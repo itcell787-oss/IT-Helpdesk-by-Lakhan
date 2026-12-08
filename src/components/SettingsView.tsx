@@ -193,13 +193,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   // -------------------------------------------------------------
   // Profile Management State (Super Admin & Admin Profile Editing)
   // -------------------------------------------------------------
+  const canManageProfileAvatar = currentUser.role === 'admin' || currentUser.role === 'superadmin';
   const [profileName, setProfileName] = useState(currentUser.name);
   const [profileEmail, setProfileEmail] = useState(currentUser.email);
   const [profileTitle, setProfileTitle] = useState(currentUser.title || 'Senior System Administrator');
   const [profilePhone, setProfilePhone] = useState(currentUser.phone || '+1 (555) 019-2834');
   const [profileAvatar, setProfileAvatar] = useState(currentUser.avatar || '');
+  const [avatarUrlInput, setAvatarUrlInput] = useState(
+    currentUser.avatar && !currentUser.avatar.startsWith('data:') ? currentUser.avatar : ''
+  );
+  const [avatarPreviewError, setAvatarPreviewError] = useState(false);
+  const [avatarFetching, setAvatarFetching] = useState(false);
+  const [avatarFeedback, setAvatarFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [profileSaving, setProfileSaving] = useState(false);
   const [profileSuccessMsg, setProfileSuccessMsg] = useState<string | null>(null);
+  const [profileErrorMsg, setProfileErrorMsg] = useState<string | null>(null);
 
   // Profile Change Password State (Super Admin & Users can change password in Profile Settings)
   const [currentPassword, setCurrentPassword] = useState('');
@@ -218,6 +226,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setProfileTitle(currentUser.title || '');
     setProfilePhone(currentUser.phone || '');
     setProfileAvatar(currentUser.avatar || '');
+    setAvatarUrlInput(currentUser.avatar && !currentUser.avatar.startsWith('data:') ? currentUser.avatar : '');
+    setAvatarPreviewError(false);
   }, [currentUser]);
 
   // -------------------------------------------------------------
@@ -1362,25 +1372,118 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     handleSaveRequesterAssetOptions(defaultRequesterOptions);
   };
 
+  const handleFetchAvatarFromUrl = async () => {
+    if (!canManageProfileAvatar) return;
+    const rawUrl = avatarUrlInput.trim();
+    if (!rawUrl) {
+      setAvatarFeedback({ type: 'error', text: 'Please paste an https:// image URL first.' });
+      return;
+    }
+    setAvatarFetching(true);
+    setAvatarFeedback(null);
+    try {
+      const result = await api.fetchAvatarFromUrl(rawUrl);
+      setProfileAvatar(result.dataUrl);
+      setAvatarPreviewError(false);
+      setAvatarFeedback({
+        type: 'success',
+        text: 'Image imported and cached! Click "Save Profile Details" to apply it everywhere.',
+      });
+    } catch (err: any) {
+      setAvatarFeedback({
+        type: 'error',
+        text: err?.message || 'Could not load image from this URL. Try uploading the photo directly from your device.',
+      });
+    } finally {
+      setAvatarFetching(false);
+    }
+  };
+
+  const handleAvatarFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!canManageProfileAvatar) return;
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!/^image\/(jpeg|jpg|png|webp|gif)$/i.test(file.type)) {
+      setAvatarFeedback({ type: 'error', text: 'Please select a JPEG, PNG, WebP, or GIF image file.' });
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setAvatarFeedback({ type: 'error', text: 'Image file is too large (max 5 MB before resizing).' });
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      const img = new window.Image();
+      img.onload = () => {
+        try {
+          const targetSize = 256;
+          const canvas = document.createElement('canvas');
+          canvas.width = targetSize;
+          canvas.height = targetSize;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            setProfileAvatar(dataUrl);
+            setAvatarUrlInput('');
+            setAvatarPreviewError(false);
+            return;
+          }
+          const side = Math.min(img.width, img.height);
+          const sx = (img.width - side) / 2;
+          const sy = (img.height - side) / 2;
+          ctx.drawImage(img, sx, sy, side, side, 0, 0, targetSize, targetSize);
+          const compressed = canvas.toDataURL('image/jpeg', 0.9);
+          setProfileAvatar(compressed);
+          setAvatarUrlInput('');
+          setAvatarPreviewError(false);
+          setAvatarFeedback({
+            type: 'success',
+            text: 'Photo ready! Click "Save Profile Details" to update your profile photo.',
+          });
+        } catch {
+          setProfileAvatar(dataUrl);
+          setAvatarUrlInput('');
+          setAvatarPreviewError(false);
+        }
+      };
+      img.onerror = () => {
+        setAvatarFeedback({ type: 'error', text: 'Could not read the selected image file.' });
+      };
+      img.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  };
+
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!profileName.trim() || !profileEmail.trim()) return;
     setProfileSaving(true);
     setProfileSuccessMsg(null);
+    setProfileErrorMsg(null);
     try {
-      if (onUpdateUser) {
-        await onUpdateUser(currentUser.id, {
-          name: profileName.trim(),
-          email: profileEmail.trim(),
-          title: profileTitle.trim(),
-          phone: profilePhone.trim(),
-          avatar: profileAvatar.trim(),
-        });
+      const payload: Partial<User> = {
+        name: profileName.trim(),
+        email: profileEmail.trim(),
+        title: profileTitle.trim(),
+        phone: profilePhone.trim(),
+      };
+      if (canManageProfileAvatar) {
+        const finalAvatar =
+          profileAvatar.startsWith('data:')
+            ? profileAvatar
+            : (avatarUrlInput.trim() || profileAvatar.trim());
+        payload.avatar = finalAvatar;
       }
+      if (onUpdateUser) {
+        await onUpdateUser(currentUser.id, payload);
+      }
+      setAvatarFeedback(null);
       setProfileSuccessMsg('Profile updated successfully! Role and contact details synced.');
-      setTimeout(() => setProfileSuccessMsg(null), 3000);
+      setTimeout(() => setProfileSuccessMsg(null), 3500);
     } catch (err: any) {
-      alert(err.message || 'Failed to update profile');
+      setProfileErrorMsg(err?.message || 'Failed to update profile');
     } finally {
       setProfileSaving(false);
     }
@@ -1857,18 +1960,107 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
 
-                <div>
-                  <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1">
-                    Profile Avatar URL (Optional)
-                  </label>
-                  <input
-                    type="url"
-                    placeholder="https://images.unsplash.com/... or leave blank for initials"
-                    value={profileAvatar}
-                    onChange={(e) => setProfileAvatar(e.target.value)}
-                    className="w-full px-3 py-2 text-xs neu-input bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-white/15 rounded-xl text-slate-900 dark:text-slate-100 font-medium focus:outline-none focus:ring-2 focus:ring-cyan-500/40"
-                  />
-                </div>
+                {canManageProfileAvatar && (
+                  <div className="p-3.5 rounded-xl bg-slate-50/90 dark:bg-slate-900/60 border border-slate-200 dark:border-white/10 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
+                        Profile Avatar (Admin Only)
+                      </label>
+                      {profileAvatar && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setProfileAvatar('');
+                            setAvatarUrlInput('');
+                            setAvatarPreviewError(false);
+                            setAvatarFeedback({ type: 'success', text: 'Avatar cleared. Click "Save Profile Details" to apply.' });
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" /> Remove Photo
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        placeholder="Paste image URL (LinkedIn, Gravatar, CDN...) or upload a photo below"
+                        value={avatarUrlInput}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setAvatarUrlInput(val);
+                          setProfileAvatar(val.trim());
+                          setAvatarPreviewError(false);
+                          setAvatarFeedback(null);
+                        }}
+                        className="flex-1 px-3 py-2 text-xs neu-input bg-white dark:bg-slate-950 border border-slate-300 dark:border-white/15 rounded-xl text-slate-900 dark:text-slate-100 font-medium focus:outline-none focus:ring-2 focus:ring-cyan-500/40"
+                      />
+                      <button
+                        type="button"
+                        disabled={avatarFetching || !avatarUrlInput.trim()}
+                        onClick={handleFetchAvatarFromUrl}
+                        className="px-3 py-2 text-xs font-bold rounded-xl text-cyan-800 dark:text-cyan-200 bg-cyan-50 dark:bg-cyan-950/60 hover:bg-cyan-100 dark:hover:bg-cyan-900/60 border border-cyan-300 dark:border-cyan-700/60 transition-colors cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                        title="Download and permanently cache the image so hotlink-protected sites (like LinkedIn) always load"
+                      >
+                        {avatarFetching ? (
+                          <>
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin" /> Importing...
+                          </>
+                        ) : (
+                          <>
+                            <Download className="w-3.5 h-3.5" /> Import URL
+                          </>
+                        )}
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-300 dark:border-white/15 cursor-pointer transition-colors">
+                        <Upload className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+                        <span>Upload Photo from Device</span>
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp,image/gif"
+                          onChange={handleAvatarFileUpload}
+                          className="hidden"
+                        />
+                      </label>
+                      {profileAvatar.startsWith('data:') && (
+                        <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                          ✓ Cached photo ready
+                        </span>
+                      )}
+                    </div>
+
+                    {avatarPreviewError && profileAvatar && !profileAvatar.startsWith('data:') && (
+                      <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700/60 text-[11px] text-amber-800 dark:text-amber-200 flex items-start gap-1.5">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>
+                          Direct browser preview was blocked by the remote host. Click <strong>Import URL</strong> to cache it via the server, or use <strong>Upload Photo from Device</strong>.
+                        </span>
+                      </div>
+                    )}
+
+                    {avatarFeedback && (
+                      <div
+                        className={`p-2 rounded-lg text-[11px] font-medium border ${
+                          avatarFeedback.type === 'success'
+                            ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700/60 text-emerald-800 dark:text-emerald-200'
+                            : 'bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-700/60 text-rose-800 dark:text-rose-200'
+                        }`}
+                      >
+                        {avatarFeedback.text}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {profileErrorMsg && (
+                  <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-700/60 text-xs font-medium text-rose-800 dark:text-rose-200">
+                    {profileErrorMsg}
+                  </div>
+                )}
 
                 <div className="pt-2 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 border-t border-slate-200 dark:border-white/10">
                   <span className="text-[11px] text-slate-600 dark:text-slate-400 font-medium">
@@ -1897,10 +2089,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="space-y-4">
               <div className="neu-card p-5 rounded-2xl border border-slate-200 dark:border-white/10 space-y-4 text-center sm:text-left">
                 <div className="flex items-center gap-3">
-                  {profileAvatar ? (
+                  {canManageProfileAvatar && profileAvatar && !avatarPreviewError ? (
                     <img
                       src={profileAvatar}
                       alt={profileName}
+                      referrerPolicy="no-referrer"
+                      onLoad={() => setAvatarPreviewError(false)}
+                      onError={() => setAvatarPreviewError(true)}
                       className="w-14 h-14 rounded-2xl object-cover border-2 border-cyan-500/40 shadow-sm"
                     />
                   ) : (
@@ -2403,8 +2598,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <tr key={user.id} className="hover:bg-slate-50/80 dark:hover:bg-white/[0.02] transition-colors">
                       <td className="py-3 px-4">
                         <div className="flex items-center gap-2.5">
-                          {user.avatar ? (
-                            <img src={user.avatar} alt={user.name} className="w-7 h-7 rounded-lg object-cover" />
+                          {user.avatar && (user.role === 'admin' || user.role === 'superadmin') ? (
+                            <img
+                              src={user.avatar}
+                              alt={user.name}
+                              referrerPolicy="no-referrer"
+                              className="w-7 h-7 rounded-lg object-cover"
+                            />
                           ) : (
                             <div className="w-7 h-7 rounded-lg bg-cyan-600 text-white font-bold text-[10px] flex items-center justify-center">
                               {user.name.slice(0, 2).toUpperCase()}

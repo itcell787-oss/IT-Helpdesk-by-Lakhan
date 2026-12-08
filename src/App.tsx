@@ -872,7 +872,8 @@ export default function App() {
       loadData();
       return updated;
     } catch (err: any) {
-      alert(err.message || 'Failed updating user');
+      showToast(`Error: ${err.message || 'Failed updating user'}`);
+      throw err;
     }
   };
 

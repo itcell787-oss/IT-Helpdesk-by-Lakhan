@@ -167,6 +167,13 @@ export const api = {
     });
   },
 
+  async fetchAvatarFromUrl(url: string): Promise<{ dataUrl: string; contentType: string; sizeBytes: number }> {
+    return request('/api/users/fetch-avatar', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    });
+  },
+
   async deleteUser(id: string): Promise<{ success: boolean; deletedUserId: string }> {
     return request(`/api/users/${id}`, {
       method: 'DELETE',

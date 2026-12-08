@@ -1645,6 +1645,115 @@ async function runTestSuite() {
 
   await testOrganizationsLifecycleAndEmailUnspecifiedOrg();
 
+  // =========================================================
+  // TEST 20: Admin-Only Profile Avatar RBAC & Safe Avatar URL / Upload Guards
+  // =========================================================
+  const testAdminOnlyProfileAvatarAndUrlSafety = async () => {
+    console.log('\n--- 20. Admin-Only Profile Avatar & Safe URL Tests ---');
+    const expressApp = express();
+    expressApp.use(express.json());
+    expressApp.use('/api', apiRouter);
+
+    const server = await new Promise<import('http').Server>((resolve) => {
+      const s = expressApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 3000;
+      const baseUrl = `http://127.0.0.1:${port}`;
+
+      const superadmin = (db.get('users') || []).find((u) => u.role === 'superadmin');
+      const tech = (db.get('users') || []).find((u) => u.role === 'technician');
+      assert('Found superadmin and technician for avatar RBAC tests', Boolean(superadmin && tech));
+      if (!superadmin || !tech) return;
+
+      // 1. Unauthenticated PATCH /api/users/:id rejected with 401
+      const unauthPatch = await fetch(`${baseUrl}/api/users/${superadmin.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ avatar: 'https://example.com/pic.png' }),
+      });
+      assert('Unauthenticated profile update is rejected (401)', unauthPatch.status === 401);
+
+      // 2. Technician cannot call POST /api/users/fetch-avatar (403)
+      const techFetchRes = await fetch(`${baseUrl}/api/users/fetch-avatar`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': tech.id },
+        body: JSON.stringify({ url: 'https://example.com/pic.png' }),
+      });
+      assert('Non-admin technician cannot import profile avatar URL (403)', techFetchRes.status === 403);
+
+      // 3. Technician cannot set avatar on their own profile via PATCH /api/users/:id (403)
+      const techAvatarPatch = await fetch(`${baseUrl}/api/users/${tech.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': tech.id },
+        body: JSON.stringify({
+          name: tech.name,
+          avatar: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        }),
+      });
+      assert('Non-admin technician cannot modify profile avatar via PATCH (403)', techAvatarPatch.status === 403);
+
+      // 4. SSRF & unsafe scheme checks reject localhost, cloud metadata, private IP, javascript:, and SVG data URIs
+      const blockedUrls = [
+        'http://127.0.0.1/avatar.png',
+        'http://169.254.169.254/latest/meta-data',
+        'http://192.168.1.50/pic.jpg',
+        'http://localhost:3000/logo.png',
+        'javascript:alert(1)',
+      ];
+      let allBlocked = true;
+      for (const badUrl of blockedUrls) {
+        const res = await fetch(`${baseUrl}/api/users/fetch-avatar`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+          body: JSON.stringify({ url: badUrl }),
+        });
+        if (res.status !== 400) allBlocked = false;
+      }
+      assert('Avatar URL fetcher blocks loopback, private, metadata, and unsafe schemes (400)', allBlocked);
+
+      const svgRes = await fetch(`${baseUrl}/api/users/${superadmin.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          avatar: 'data:image/svg+xml;base64,PHN2Zy8+',
+        }),
+      });
+      assert('SVG data URI avatars are blocked to prevent script injection (400)', svgRes.status === 400);
+
+      // 5. Superadmin can save a valid uploaded raster image data URL and clear it cleanly
+      const tinyPng =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      const saveAvatarRes = await fetch(`${baseUrl}/api/users/${superadmin.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({ avatar: tinyPng }),
+      });
+      const updatedAdmin = (await saveAvatarRes.json()) as any;
+      assert(
+        'Superadmin can save valid raster profile photo',
+        saveAvatarRes.status === 200 && updatedAdmin.avatar === tinyPng
+      );
+
+      const clearAvatarRes = await fetch(`${baseUrl}/api/users/${superadmin.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({ avatar: '' }),
+      });
+      const clearedAdmin = (await clearAvatarRes.json()) as any;
+      assert(
+        'Superadmin can clear profile photo back to initials',
+        clearAvatarRes.status === 200 && clearedAdmin.avatar === ''
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  };
+
+  await testAdminOnlyProfileAvatarAndUrlSafety();
+
   try {
     fs.copyFileSync('data/database.seed.json', 'data/database.json');
     if (fs.existsSync('data/database.json.bak')) {

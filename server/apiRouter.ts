@@ -1,5 +1,7 @@
 import { Router, Request, Response } from 'express';
 import crypto from 'crypto';
+import dns from 'dns';
+import net from 'net';
 import os from 'os';
 import fs from 'fs';
 import path from 'path';
@@ -789,22 +791,267 @@ apiRouter.post('/users', (req: Request, res: Response) => {
   res.status(201).json(newUser);
 });
 
-apiRouter.patch('/users/:id', (req: Request, res: Response) => {
+const ALLOWED_AVATAR_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+]);
+
+const MAX_AVATAR_BYTES = 2 * 1024 * 1024; // 2 MB
+
+function isPrivateOrReservedIp(ip: string): boolean {
+  const normalized = ip.trim().toLowerCase();
+  if (normalized.startsWith('::ffff:')) {
+    const mappedV4 = normalized.slice(7);
+    if (net.isIPv4(mappedV4)) return isPrivateOrReservedIp(mappedV4);
+  }
+  if (net.isIPv4(normalized)) {
+    const parts = normalized.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b, c] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (net.isIPv6(normalized)) {
+    if (normalized === '::' || normalized === '::1') return true;
+    if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true;
+    if (
+      normalized.startsWith('fe8') ||
+      normalized.startsWith('fe9') ||
+      normalized.startsWith('fea') ||
+      normalized.startsWith('feb')
+    ) {
+      return true;
+    }
+    if (normalized.startsWith('ff')) return true;
+    return false;
+  }
+  return true;
+}
+
+async function assertSafeExternalImageUrl(rawUrl: string): Promise<URL> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('Invalid avatar URL format. Please enter a valid https:// image link.');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Only http:// and https:// image URLs are allowed.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Credentials inside avatar URLs are not allowed.');
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (
+    !hostname ||
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal')
+  ) {
+    throw new Error('Local or internal network addresses cannot be used as avatar URLs.');
+  }
+  if (net.isIP(hostname)) {
+    if (isPrivateOrReservedIp(hostname)) {
+      throw new Error('Private or reserved IP addresses cannot be used as avatar URLs.');
+    }
+    return parsed;
+  }
+  const resolved = await dns.promises.lookup(hostname, { all: true });
+  if (!resolved || resolved.length === 0) {
+    throw new Error('Could not resolve hostname for avatar URL.');
+  }
+  for (const entry of resolved) {
+    if (isPrivateOrReservedIp(entry.address)) {
+      throw new Error('Avatar URL resolves to a private or restricted network address.');
+    }
+  }
+  return parsed;
+}
+
+function detectRasterMimeFromBuffer(buf: Buffer): string | null {
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf.length >= 6 && buf.subarray(0, 4).toString('ascii') === 'GIF8') return 'image/gif';
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  if (buf.length >= 12 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = buf.subarray(8, 12).toString('ascii');
+    if (brand === 'avif' || brand === 'avis') return 'image/avif';
+  }
+  return null;
+}
+
+async function fetchExternalAvatarAsDataUrl(rawUrl: string): Promise<{ dataUrl: string; contentType: string; sizeBytes: number }> {
+  let currentUrl = await assertSafeExternalImageUrl(rawUrl);
+  let response: globalThis.Response | null = null;
+
+  for (let hop = 0; hop < 4; hop++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      response = await fetch(currentUrl.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          Accept: 'image/avif,image/webp,image/apng,image/png,image/jpeg,image/gif,image/*;q=0.8',
+        },
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      if (!location) {
+        throw new Error('Image URL redirected without a target location.');
+      }
+      const nextUrlStr = new URL(location, currentUrl).toString();
+      currentUrl = await assertSafeExternalImageUrl(nextUrlStr);
+      continue;
+    }
+    break;
+  }
+
+  if (!response) {
+    throw new Error('Could not reach the remote image server.');
+  }
+  if (response.status >= 300 && response.status < 400) {
+    throw new Error('Too many redirects while loading avatar image.');
+  }
+  if (!response.ok) {
+    throw new Error(
+      `Remote server returned HTTP ${response.status}. The image link may be expired or require sign-in — try uploading the photo directly.`
+    );
+  }
+
+  const contentLengthHeader = response.headers.get('content-length');
+  if (contentLengthHeader && Number(contentLengthHeader) > MAX_AVATAR_BYTES) {
+    throw new Error('Avatar image exceeds the 2 MB maximum size limit.');
+  }
+
+  const arrayBuffer = await response.arrayBuffer();
+  const buffer = Buffer.from(arrayBuffer);
+  if (buffer.length === 0) {
+    throw new Error('Remote URL returned an empty image.');
+  }
+  if (buffer.length > MAX_AVATAR_BYTES) {
+    throw new Error('Avatar image exceeds the 2 MB maximum size limit.');
+  }
+
+  const rawContentType = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  const detectedMime = detectRasterMimeFromBuffer(buffer);
+  const resolvedMime = ALLOWED_AVATAR_MIME_TYPES.has(rawContentType)
+    ? rawContentType === 'image/jpg'
+      ? 'image/jpeg'
+      : rawContentType
+    : detectedMime;
+
+  if (!resolvedMime || !ALLOWED_AVATAR_MIME_TYPES.has(resolvedMime)) {
+    throw new Error(
+      'URL did not return a supported image (JPEG, PNG, WebP, GIF, or AVIF). Try copying the direct image address or uploading the photo directly.'
+    );
+  }
+
+  return {
+    dataUrl: `data:${resolvedMime};base64,${buffer.toString('base64')}`,
+    contentType: resolvedMime,
+    sizeBytes: buffer.length,
+  };
+}
+
+apiRouter.post('/users/fetch-avatar', async (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor || (actor.role !== 'admin' && actor.role !== 'superadmin')) {
+    return res.status(403).json({ error: 'Only Administrators and Super Administrators can import profile avatars.' });
+  }
+
+  const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+  if (!rawUrl) {
+    return res.status(400).json({ error: 'Avatar URL is required.' });
+  }
+
+  try {
+    const result = await fetchExternalAvatarAsDataUrl(rawUrl);
+    res.json(result);
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to fetch avatar image from URL.' });
+  }
+});
+
+apiRouter.patch('/users/:id', async (req: Request, res: Response) => {
   const { id } = req.params;
   const users = db.get('users');
   const idx = users.findIndex(u => u.id === id);
   if (idx === -1) return res.status(404).json({ error: 'User not found' });
 
-  const actor = getActor(req);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to update a profile.' });
+  }
 
   const oldUser = users[idx];
-  const updates = req.body;
+  const updates = { ...(req.body || {}) };
 
   const isSelf = actor.id === id;
   const isAdmin = actor.role === 'admin' || actor.role === 'superadmin';
 
   if (!isSelf && !isAdmin) {
     return res.status(403).json({ error: 'Permission denied to edit this profile.' });
+  }
+
+  // Profile avatar option is restricted strictly to Admins and Super Admins
+  if (updates.avatar !== undefined) {
+    const incomingAvatar = typeof updates.avatar === 'string' ? updates.avatar.trim() : '';
+    const existingAvatar = (oldUser.avatar || '').trim();
+
+    if (!isAdmin) {
+      if (incomingAvatar !== existingAvatar) {
+        return res.status(403).json({ error: 'Profile avatar option is only available to Administrators and Super Administrators.' });
+      }
+      delete updates.avatar;
+    } else if (incomingAvatar === '') {
+      updates.avatar = '';
+    } else if (incomingAvatar.startsWith('data:')) {
+      const isValidDataImage = /^data:image\/(jpeg|jpg|png|webp|gif|avif);base64,[A-Za-z0-9+/=]+$/i.test(incomingAvatar);
+      if (!isValidDataImage || incomingAvatar.length > 2_900_000) {
+        return res.status(400).json({ error: 'Invalid uploaded avatar format. Only JPEG, PNG, WebP, GIF, or AVIF images up to 2 MB are supported.' });
+      }
+      updates.avatar = incomingAvatar;
+    } else {
+      // Validate external URL against SSRF and try caching as permanent raster data URL so hotlink/CORP/token-expiry sites (e.g. LinkedIn) work everywhere
+      try {
+        await assertSafeExternalImageUrl(incomingAvatar);
+      } catch (err: any) {
+        return res.status(400).json({ error: err?.message || 'Invalid avatar URL.' });
+      }
+      try {
+        const fetched = await fetchExternalAvatarAsDataUrl(incomingAvatar);
+        updates.avatar = fetched.dataUrl;
+      } catch {
+        // Fallback to storing the validated external URL (rendered with referrerPolicy="no-referrer" on client)
+        updates.avatar = incomingAvatar;
+      }
+    }
   }
 
   const updatedUser: User = {

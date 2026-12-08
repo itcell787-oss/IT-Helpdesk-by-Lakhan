@@ -61,11 +61,19 @@ export const Navbar: React.FC<NavbarProps> = ({
   const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
 
   const [logoError, setLogoError] = useState(false);
+  const [avatarError, setAvatarError] = useState(false);
 
   // If currentUser is null, activeUser is null (guest mode)
   const isGuest = !currentUser;
   const isStaff = Boolean(currentUser && currentUser.role !== 'requester');
   const isRequester = Boolean(currentUser && currentUser.role === 'requester');
+  const canShowProfileAvatar = Boolean(
+    currentUser &&
+      (currentUser.role === 'admin' || currentUser.role === 'superadmin') &&
+      currentUser.avatar &&
+      currentUser.avatar.trim() &&
+      !avatarError
+  );
 
   const branding = organization?.branding || {};
   const logoUrl = branding.logoUrl?.trim();
@@ -76,6 +84,10 @@ export const Navbar: React.FC<NavbarProps> = ({
   React.useEffect(() => {
     setLogoError(false);
   }, [logoUrl]);
+
+  React.useEffect(() => {
+    setAvatarError(false);
+  }, [currentUser?.avatar, currentUser?.id]);
 
   const roleBadgeStyles: Record<string, string> = {
     superadmin: 'text-violet-700 dark:text-violet-400 bg-violet-100 dark:bg-violet-950/60 border-violet-300 dark:border-violet-800/60',
@@ -339,9 +351,19 @@ export const Navbar: React.FC<NavbarProps> = ({
                 title={`${currentUser.name} (${userRoleFormatted}${employeeCodeFormatted ? ' ' + employeeCodeFormatted : ''})`}
                 className="flex items-center gap-2 p-1 lg:px-2.5 lg:py-1.5 text-xs font-bold text-slate-900 dark:text-slate-100 bg-slate-100/80 dark:bg-slate-900/80 hover:bg-slate-200/80 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl transition-all cursor-pointer shadow-2xs whitespace-nowrap shrink-0"
               >
-                <div className="w-7 h-7 rounded-full bg-gradient-to-tr from-cyan-600 to-indigo-600 flex items-center justify-center text-white font-black text-xs ring-2 ring-cyan-500/20 shadow-xs shrink-0">
-                  {userInitial}
-                </div>
+                {canShowProfileAvatar ? (
+                  <img
+                    src={currentUser.avatar}
+                    alt={currentUser.name}
+                    referrerPolicy="no-referrer"
+                    onError={() => setAvatarError(true)}
+                    className="w-7 h-7 rounded-full object-cover ring-2 ring-cyan-500/30 shadow-xs shrink-0"
+                  />
+                ) : (
+                  <div className="w-7 h-7 rounded-full bg-gradient-to-tr from-cyan-600 to-indigo-600 flex items-center justify-center text-white font-black text-xs ring-2 ring-cyan-500/20 shadow-xs shrink-0">
+                    {userInitial}
+                  </div>
+                )}
 
                 <div className="hidden lg:flex flex-col text-left leading-tight">
                   <span className="font-extrabold text-xs text-slate-900 dark:text-slate-100 max-w-[115px] xl:max-w-[135px] truncate">
@@ -359,18 +381,33 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <div className="absolute right-0 mt-2 w-84 sm:w-96 glass-dropdown rounded-xl p-2 z-50 border border-slate-200 dark:border-slate-800 shadow-2xl animate-in fade-in zoom-in-95 duration-150 max-h-[calc(100vh-5rem)] flex flex-col overflow-hidden bg-white/95 dark:bg-slate-900/95 backdrop-blur-xl">
                   <div className="px-3 py-2 border-b border-slate-200 dark:border-white/10 space-y-1.5 shrink-0">
                     <div className="text-[10px] uppercase tracking-wider font-bold text-slate-500 dark:text-slate-400">Signed In As</div>
-                    <div className="bg-cyan-50 dark:bg-cyan-950/60 p-2.5 rounded-xl border border-cyan-300/80 dark:border-cyan-800/50 space-y-1">
-                      <div className="text-xs font-mono font-black text-slate-900 dark:text-white break-words leading-tight flex items-center justify-between">
-                        <span>{currentUser.name}</span>
-                        <span className="px-1.5 py-0.5 text-[9px] rounded font-bold uppercase bg-cyan-600 text-white">
-                          {userRoleFormatted}
-                        </span>
-                      </div>
-                      <div className="text-[11px] font-mono font-bold text-cyan-800 dark:text-cyan-300 break-words">
-                        {currentUser.email}
-                      </div>
-                      <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
-                        Employee ID: {employeeCodeFormatted}
+                    <div className="bg-cyan-50 dark:bg-cyan-950/60 p-2.5 rounded-xl border border-cyan-300/80 dark:border-cyan-800/50 flex items-start gap-2.5">
+                      {canShowProfileAvatar ? (
+                        <img
+                          src={currentUser.avatar}
+                          alt={currentUser.name}
+                          referrerPolicy="no-referrer"
+                          onError={() => setAvatarError(true)}
+                          className="w-10 h-10 rounded-xl object-cover border border-cyan-400/50 shadow-xs shrink-0"
+                        />
+                      ) : (
+                        <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-cyan-600 to-indigo-600 flex items-center justify-center text-white font-black text-sm shadow-xs shrink-0">
+                          {userInitial}
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="text-xs font-mono font-black text-slate-900 dark:text-white break-words leading-tight flex items-center justify-between gap-1.5">
+                          <span className="truncate">{currentUser.name}</span>
+                          <span className="px-1.5 py-0.5 text-[9px] rounded font-bold uppercase bg-cyan-600 text-white shrink-0">
+                            {userRoleFormatted}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono font-bold text-cyan-800 dark:text-cyan-300 break-words">
+                          {currentUser.email}
+                        </div>
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
+                          Employee ID: {employeeCodeFormatted}
+                        </div>
                       </div>
                     </div>
 
