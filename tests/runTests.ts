@@ -1773,6 +1773,205 @@ async function runTestSuite() {
 
   await testAdminOnlyProfileAvatarAndUrlSafety();
 
+  // =========================================================
+  // TEST 21: Seating Arrangement Buildings, Multi-Floor Schemas & Asset Desk Sync
+  // =========================================================
+  const testSeatingBuildingsAndFloorPlans = async () => {
+    console.log('\n--- 21. Seating Arrangement & Floor Plan Schema Tests ---');
+    const expressApp = express();
+    expressApp.use(express.json());
+    expressApp.use('/api', apiRouter);
+
+    const server = await new Promise<import('http').Server>((resolve) => {
+      const s = expressApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 3000;
+      const baseUrl = `http://127.0.0.1:${port}`;
+
+      const superadmin = (db.get('users') || []).find((u) => u.role === 'superadmin');
+      const admin = (db.get('users') || []).find((u) => u.role === 'admin');
+      const tech = (db.get('users') || []).find((u) => u.role === 'technician');
+      const invMgr = (db.get('users') || []).find((u) => u.role === 'inventory_manager');
+      const mgr = (db.get('users') || []).find((u) => u.role === 'manager');
+      const requester = (db.get('users') || []).find((u) => u.role === 'requester');
+      const primaryOrg = (db.get('organizations') || [])[0];
+      assert('Found superadmin, tech, and primary org for seating tests', Boolean(superadmin && tech && primaryOrg));
+      if (!superadmin || !tech || !primaryOrg) return;
+
+      // 1. Unauthenticated & non-admin roles cannot view or edit seating plans (403)
+      const unauthGet = await fetch(`${baseUrl}/api/seating/buildings`);
+      assert('Unauthenticated GET /api/seating/buildings is rejected (403)', unauthGet.status === 403);
+
+      if (requester) {
+        const reqGet = await fetch(`${baseUrl}/api/seating/buildings`, {
+          headers: { 'x-user-id': requester.id },
+        });
+        assert('Requester cannot access seating floor plans (403)', reqGet.status === 403);
+      }
+
+      const techGet = await fetch(`${baseUrl}/api/seating/buildings`, {
+        headers: { 'x-user-id': tech.id },
+      });
+      assert('Technician cannot view seating floor plans (403)', techGet.status === 403);
+
+      const techCreate = await fetch(`${baseUrl}/api/seating/buildings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': tech.id },
+        body: JSON.stringify({ organizationId: primaryOrg.id, name: 'Unauthorized House' }),
+      });
+      assert('Technician cannot create seating building (403)', techCreate.status === 403);
+
+      if (invMgr) {
+        const invGet = await fetch(`${baseUrl}/api/seating/buildings`, {
+          headers: { 'x-user-id': invMgr.id },
+        });
+        assert('Inventory Manager cannot view seating floor plans (403)', invGet.status === 403);
+      }
+
+      if (mgr) {
+        const mgrGet = await fetch(`${baseUrl}/api/seating/buildings`, {
+          headers: { 'x-user-id': mgr.id },
+        });
+        assert('Manager cannot view seating floor plans (403)', mgrGet.status === 403);
+      }
+
+      // 2. Superadmin (and Admin if present) can view seating plans (200)
+      const superGet = await fetch(`${baseUrl}/api/seating/buildings`, {
+        headers: { 'x-user-id': superadmin.id },
+      });
+      assert('Superadmin can view seating floor plans (200)', superGet.status === 200);
+
+      if (admin) {
+        const adminGet = await fetch(`${baseUrl}/api/seating/buildings`, {
+          headers: { 'x-user-id': admin.id },
+        });
+        assert('Admin can view seating floor plans (200)', adminGet.status === 200);
+      }
+
+      // 3. Superadmin creates Campus House 1 with 4 floors of 100 seats each (total 400)
+      const createBldgRes = await fetch(`${baseUrl}/api/seating/buildings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          organizationId: primaryOrg.id,
+          name: 'Campus House 1',
+          initialFloorCount: 4,
+          defaultFloorCapacity: 100,
+          totalCapacity: 400,
+          layoutPreset: 'office_template',
+        }),
+      });
+      const createdBldg = (await createBldgRes.json()) as any;
+      const floor1 = createdBldg?.floors?.[0];
+      const hasTemplateZones =
+        Array.isArray(floor1?.cells) &&
+        floor1.cells.some((c: any) => c.kind === 'meeting_cabin') &&
+        floor1.cells.some((c: any) => c.kind === 'server_room') &&
+        floor1.cells.some((c: any) => c.kind === 'conference_room') &&
+        floor1.cells.some((c: any) => c.kind === 'lift');
+      assert(
+        'Superadmin creates multi-floor building (4 floors x 100 = 400) with blueprint template rooms',
+        createBldgRes.status === 201 &&
+          createdBldg.name === 'Campus House 1' &&
+          createdBldg.totalCapacity === 400 &&
+          createdBldg.floors.length === 4 &&
+          hasTemplateZones
+      );
+
+      // 4. Assign seated employee who owns an asset and verify asset locationDesk syncs automatically
+      const assetWithOwner = (db.get('assets') || []).find((a) => Boolean(a.assignedUserId));
+      const seatedUserId = assetWithOwner?.assignedUserId || superadmin.id;
+      const seatedUser = (db.get('users') || []).find((u) => u.id === seatedUserId) || superadmin;
+
+      const updatedCells = floor1.cells.map((c: any, idx: number) =>
+        idx === 0 && c.kind === 'seat'
+          ? { ...c, seatCode: 'F1-D01', assignedUserId: seatedUser.id, assignedUserName: seatedUser.name }
+          : c
+      );
+
+      const patchFloorRes = await fetch(`${baseUrl}/api/seating/buildings/${createdBldg.id}/floors/${floor1.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          cells: updatedCells,
+          syncAssetLocations: true,
+        }),
+      });
+      const patchFloorJson = (await patchFloorRes.json()) as any;
+      const syncedAsset = assetWithOwner
+        ? (db.get('assets') || []).find((a) => a.id === assetWithOwner.id)
+        : null;
+      assert(
+        'Saving floor seat assignment persists employee on desk and syncs assigned asset desk location',
+        patchFloorRes.status === 200 &&
+          patchFloorJson.floor?.cells?.[0]?.assignedUserId === seatedUser.id &&
+          (!assetWithOwner || syncedAsset?.locationDesk === 'Campus House 1 • Floor 1 • F1-D01')
+      );
+
+      // 5. Add Floor 5 with 150x150 grid and verify >150 clamps at 150
+      const addFloorRes = await fetch(`${baseUrl}/api/seating/buildings/${createdBldg.id}/floors`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          name: 'Floor 5',
+          levelNumber: 5,
+          seatingCapacity: 100,
+          rows: 150,
+          cols: 150,
+          layoutPreset: 'desk_rows',
+        }),
+      });
+      const addedFloorJson = (await addFloorRes.json()) as any;
+      assert(
+        'Superadmin can add a floor with up to 150x150 grid dimensions',
+        addFloorRes.status === 201 &&
+          addedFloorJson.building?.floors?.length === 5 &&
+          addedFloorJson.floor?.rows === 150 &&
+          addedFloorJson.floor?.cols === 150
+      );
+
+      const clampRes = await fetch(
+        `${baseUrl}/api/seating/buildings/${createdBldg.id}/floors/${addedFloorJson.floor.id}`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+          body: JSON.stringify({ rows: 220, cols: 220 }),
+        }
+      );
+      const clampJson = (await clampRes.json()) as any;
+      assert(
+        'Grid dimensions above 150 are safely clamped to 150x150 on the server',
+        clampRes.status === 200 && clampJson.floor?.rows === 150 && clampJson.floor?.cols === 150
+      );
+
+      const delFloorRes = await fetch(
+        `${baseUrl}/api/seating/buildings/${createdBldg.id}/floors/${addedFloorJson.floor.id}`,
+        {
+          method: 'DELETE',
+          headers: { 'x-user-id': superadmin.id },
+        }
+      );
+      const delFloorJson = (await delFloorRes.json()) as any;
+      assert(
+        'Superadmin can remove a floor cleanly',
+        delFloorRes.status === 200 && delFloorJson.building?.floors?.length === 4
+      );
+
+      const delBldgRes = await fetch(`${baseUrl}/api/seating/buildings/${createdBldg.id}`, {
+        method: 'DELETE',
+        headers: { 'x-user-id': superadmin.id },
+      });
+      assert('Superadmin can delete a seating building cleanly', delBldgRes.status === 200);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  };
+
+  await testSeatingBuildingsAndFloorPlans();
+
   try {
     fs.copyFileSync('data/database.seed.json', 'data/database.json');
     if (fs.existsSync('data/database.json.bak')) {

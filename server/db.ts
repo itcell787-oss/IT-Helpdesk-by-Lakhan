@@ -28,6 +28,9 @@ import {
   AttendanceReportSchedule,
   TechnicianAssignedTask,
   PortalAnnouncement,
+  SeatingBuilding,
+  SeatingFloor,
+  SeatingCell,
 } from '../src/types';
 
 import {
@@ -79,6 +82,7 @@ export interface DatabaseSchema {
   attendanceSchedule: AttendanceReportSchedule;
   technicianTasks: TechnicianAssignedTask[];
   announcements: PortalAnnouncement[];
+  seatingBuildings: SeatingBuilding[];
   currentUserId: string;
   nextTicketSequence: number;
 }
@@ -257,6 +261,9 @@ class DatabaseEngine {
         if (!Array.isArray(parsed.attendanceSessions)) parsed.attendanceSessions = [];
         if (!Array.isArray(parsed.technicianTasks)) parsed.technicianTasks = [];
         if (!Array.isArray(parsed.announcements)) parsed.announcements = [];
+        if (!Array.isArray(parsed.seatingBuildings)) {
+          parsed.seatingBuildings = createDefaultSeatingBuildings(parsed.organizations || initialOrganizations, parsed.users || initialUsers);
+        }
         if (!parsed.attendanceSchedule) {
           parsed.attendanceSchedule = {
             enabled: false,
@@ -512,6 +519,7 @@ class DatabaseEngine {
       },
       technicianTasks: [],
       announcements: [],
+      seatingBuildings: createDefaultSeatingBuildings(initialOrganizations, initialUsers),
       currentUserId: '', // By default: guest session (landing on End User Portal)
       nextTicketSequence: 110,
     };
@@ -656,6 +664,198 @@ class DatabaseEngine {
     this.save();
     return true;
   }
+}
+
+export function createOfficeFloorTemplateCells(
+  floorPrefix: string = 'F1',
+  seedUsers: User[] = []
+): SeatingCell[] {
+  const cells: SeatingCell[] = [];
+  let seatCounter = 1;
+  let userCursor = 0;
+
+  const addSeat = (row: number, col: number, assignNextUser: boolean = false) => {
+    const code = `${floorPrefix}-D${String(seatCounter).padStart(2, '0')}`;
+    seatCounter += 1;
+    const assigned = assignNextUser && userCursor < seedUsers.length ? seedUsers[userCursor++] : undefined;
+    cells.push({
+      id: `cell-${floorPrefix.toLowerCase()}-r${row}-c${col}`,
+      row,
+      col,
+      rowSpan: 1,
+      colSpan: 1,
+      kind: 'seat',
+      seatCode: code,
+      ...(assigned ? { assignedUserId: assigned.id, assignedUserName: assigned.name } : {}),
+    });
+  };
+
+  // Top left bay (rows 0-1, cols 0-3)
+  [0, 1, 2, 3].forEach((c) => addSeat(0, c, false));
+  addSeat(1, 0, false);
+  [1, 2, 3].forEach((c) => addSeat(1, c, true));
+
+  // Mid left bay (rows 3-4)
+  addSeat(3, 0, false);
+  [1, 2, 3].forEach((c) => addSeat(3, c, true));
+  [0, 1, 2, 3, 4].forEach((c) => addSeat(4, c, true));
+
+  // Lower left bay (rows 6-7)
+  addSeat(6, 0, false);
+  addSeat(6, 1, false);
+  addSeat(6, 2, true);
+  addSeat(6, 3, true);
+  addSeat(6, 4, false);
+  [0, 1, 2, 3].forEach((c) => addSeat(7, c, false));
+
+  // Under-lift bench (row 7, cols 7-9)
+  [7, 8, 9].forEach((c) => addSeat(7, c, false));
+
+  // Right vertical wing (col 10, rows 0-6)
+  [0, 1, 2, 3, 4, 5].forEach((r) => addSeat(r, 10, true));
+  addSeat(6, 10, false);
+
+  // Far-right edge seats (col 12)
+  addSeat(0, 12, false);
+  addSeat(1, 12, false);
+  addSeat(3, 12, false);
+  addSeat(4, 12, true);
+  addSeat(6, 12, false);
+
+  // Bottom-right corner bench above wall (rows 9-10, cols 10-12)
+  [10, 11, 12].forEach((c) => addSeat(9, c, false));
+  [10, 11, 12].forEach((c) => addSeat(10, c, false));
+
+  // Structural & Shared Rooms matching the floor schematic
+  cells.push(
+    {
+      id: `zone-${floorPrefix.toLowerCase()}-meeting`,
+      row: 0,
+      col: 5,
+      rowSpan: 2,
+      colSpan: 2,
+      kind: 'meeting_cabin',
+      label: 'Meeting Cabin',
+    },
+    {
+      id: `zone-${floorPrefix.toLowerCase()}-entry`,
+      row: 2,
+      col: 6,
+      rowSpan: 2,
+      colSpan: 1,
+      kind: 'entry',
+      label: 'Entry',
+    },
+    {
+      id: `zone-${floorPrefix.toLowerCase()}-lift`,
+      row: 4,
+      col: 7,
+      rowSpan: 2,
+      colSpan: 3,
+      kind: 'lift',
+      label: 'Lift',
+    },
+    {
+      id: `zone-${floorPrefix.toLowerCase()}-server`,
+      row: 7,
+      col: 10,
+      rowSpan: 1,
+      colSpan: 1,
+      kind: 'server_room',
+      label: 'Server Room',
+    },
+    {
+      id: `zone-${floorPrefix.toLowerCase()}-conf`,
+      row: 9,
+      col: 0,
+      rowSpan: 3,
+      colSpan: 7,
+      kind: 'conference_room',
+      label: 'Conference Room',
+    },
+    {
+      id: `zone-${floorPrefix.toLowerCase()}-pantry`,
+      row: 9,
+      col: 7,
+      rowSpan: 3,
+      colSpan: 1,
+      kind: 'pantry',
+      label: 'Pantry',
+    },
+    {
+      id: `zone-${floorPrefix.toLowerCase()}-washroom-m`,
+      row: 9,
+      col: 8,
+      rowSpan: 3,
+      colSpan: 1,
+      kind: 'washroom_m',
+      label: 'Washroom',
+    },
+    {
+      id: `zone-${floorPrefix.toLowerCase()}-washroom-f`,
+      row: 9,
+      col: 9,
+      rowSpan: 3,
+      colSpan: 1,
+      kind: 'washroom_f',
+      label: 'Washroom',
+    },
+    {
+      id: `zone-${floorPrefix.toLowerCase()}-wall`,
+      row: 11,
+      col: 10,
+      rowSpan: 1,
+      colSpan: 3,
+      kind: 'wall',
+      label: 'Wall',
+    }
+  );
+
+  return cells;
+}
+
+function createDefaultSeatingBuildings(organizations: Organization[], users: User[]): SeatingBuilding[] {
+  const primaryOrg = organizations[0];
+  if (!primaryOrg) return [];
+
+  const orgUsers = users.filter((u) => u.organizationId === primaryOrg.id && u.status !== 'suspended');
+  const nowIso = new Date().toISOString();
+
+  const floor1: SeatingFloor = {
+    id: 'flr-hq1-f1',
+    name: 'Floor 1',
+    levelNumber: 1,
+    seatingCapacity: 100,
+    rows: 12,
+    cols: 13,
+    cells: createOfficeFloorTemplateCells('F1', orgUsers),
+    updatedAt: nowIso,
+  };
+
+  const floor2: SeatingFloor = {
+    id: 'flr-hq1-f2',
+    name: 'Floor 2',
+    levelNumber: 2,
+    seatingCapacity: 100,
+    rows: 12,
+    cols: 13,
+    cells: createOfficeFloorTemplateCells('F2', []),
+    updatedAt: nowIso,
+  };
+
+  return [
+    {
+      id: 'bldg-hq-house-1',
+      organizationId: primaryOrg.id,
+      name: 'HQ House 1',
+      address: 'Main Operations Campus',
+      totalCapacity: 200,
+      floors: [floor1, floor2],
+      notes: 'Primary campus seating blueprint with workstation bays, server room, meeting cabin, and conference room.',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    },
+  ];
 }
 
 export const db = new DatabaseEngine();

@@ -695,4 +695,53 @@ export interface TechnicianAttendanceOverviewItem {
   };
 }
 
+export type SeatingCellKind =
+  | 'seat'
+  | 'meeting_cabin'
+  | 'conference_room'
+  | 'entry'
+  | 'lift'
+  | 'server_room'
+  | 'pantry'
+  | 'washroom_m'
+  | 'washroom_f'
+  | 'wall'
+  | 'custom_zone';
 
+export interface SeatingCell {
+  id: string;
+  row: number;
+  col: number;
+  rowSpan?: number;
+  colSpan?: number;
+  kind: SeatingCellKind;
+  seatCode?: string;
+  label?: string;
+  assignedUserId?: string;
+  assignedUserName?: string;
+  customColor?: string;
+  notes?: string;
+}
+
+export interface SeatingFloor {
+  id: string;
+  name: string;
+  levelNumber: number;
+  seatingCapacity: number;
+  rows: number;
+  cols: number;
+  cells: SeatingCell[];
+  updatedAt?: string;
+}
+
+export interface SeatingBuilding {
+  id: string;
+  organizationId: string;
+  name: string;
+  address?: string;
+  totalCapacity: number;
+  floors: SeatingFloor[];
+  notes?: string;
+  createdAt: string;
+  updatedAt?: string;
+}

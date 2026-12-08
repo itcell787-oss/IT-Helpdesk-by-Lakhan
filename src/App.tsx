@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { ShieldCheck, ShieldAlert, RotateCw, X, Ticket as TicketIcon, Bell, RefreshCw } from 'lucide-react';
+import { ShieldCheck, ShieldAlert, RotateCw, X, Ticket as TicketIcon, Bell, RefreshCw, LayoutGrid } from 'lucide-react';
 import { Navbar } from './components/Navbar';
 import { Sidebar } from './components/Sidebar';
 import { DashboardView } from './components/DashboardView';
@@ -7,6 +7,7 @@ import { TicketListView } from './components/TicketListView';
 import { TicketDetailView } from './components/TicketDetailView';
 import { PortalView } from './components/PortalView';
 import { AssetListView } from './components/AssetListView';
+import { SeatingPlanView } from './components/SeatingPlanView';
 import { KnowledgeBaseView } from './components/KnowledgeBaseView';
 import { ServiceCatalogView } from './components/ServiceCatalogView';
 import { ApprovalsView } from './components/ApprovalsView';
@@ -514,24 +515,24 @@ export default function App() {
       } else if (activeView === 'assets') {
         setActiveView('portal');
         setPortalInitialTab('my-assets');
-      } else if (['settings', 'superadmin', 'superadmin-attendance', 'approvals', 'reports', 'email-channels', 'settings-profile', 'settings-mailbox'].includes(activeView)) {
+      } else if (['settings', 'superadmin', 'superadmin-attendance', 'approvals', 'reports', 'email-channels', 'seating-plans', 'settings-profile', 'settings-mailbox'].includes(activeView)) {
         setActiveView('portal');
         setPortalInitialTab('home');
       }
       return;
     }
 
-    // Inventory manager cannot view or manage tickets; only ITSM & resources
+    // Inventory manager cannot view or manage tickets or admin-only seating plans; only ITSM & resources
     if (currentUser.role === 'inventory_manager') {
-      if (['dashboard', 'tickets', 'tickets-my', 'tickets-unassigned', 'tickets-critical', 'ticket-detail', 'approvals', 'reports', 'email-channels', 'superadmin', 'superadmin-attendance'].includes(activeView)) {
+      if (['dashboard', 'tickets', 'tickets-my', 'tickets-unassigned', 'tickets-critical', 'ticket-detail', 'approvals', 'reports', 'email-channels', 'seating-plans', 'superadmin', 'superadmin-attendance'].includes(activeView)) {
         setActiveView('assets');
       }
       return;
     }
 
-    // Manager cannot access reports, email gateway, or superadmin
+    // Manager cannot access reports, email gateway, seating plans, or superadmin
     if (currentUser.role === 'manager') {
-      if (['reports', 'email-channels', 'superadmin', 'superadmin-attendance'].includes(activeView)) {
+      if (['reports', 'email-channels', 'seating-plans', 'superadmin', 'superadmin-attendance'].includes(activeView)) {
         setActiveView('dashboard');
       }
       return;
@@ -547,6 +548,14 @@ export default function App() {
 
     // Email Gateways & Mailbox Connector: only visible to superadmin and admin
     if (activeView === 'email-channels') {
+      if (currentUser.role !== 'superadmin' && currentUser.role !== 'admin') {
+        setActiveView('dashboard');
+      }
+      return;
+    }
+
+    // Seating & Floor Plans: only visible and editable by superadmin and admin
+    if (activeView === 'seating-plans') {
       if (currentUser.role !== 'superadmin' && currentUser.role !== 'admin') {
         setActiveView('dashboard');
       }
@@ -1665,10 +1674,42 @@ export default function App() {
                     }
                     showToast(`Requester Asset Self-Service is now ${nextVal ? 'ENABLED' : 'DISABLED'}`);
                   } catch (err: any) {
-                    alert(err.message || 'Failed to update asset self-service toggle');
+                    showToast(err.message || 'Failed to update asset self-service toggle');
                   }
                 }}
               />
+            )}
+
+            {currentUser && (currentUser.role === 'superadmin' || currentUser.role === 'admin') && activeView === 'seating-plans' && (
+              <div className="space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-1">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-cyan-500/10 border border-cyan-500/20 flex items-center justify-center shrink-0">
+                      <LayoutGrid className="w-5 h-5 text-cyan-600 dark:text-cyan-400" />
+                    </div>
+                    <div>
+                      <h1 className="text-xl font-extrabold text-slate-900 dark:text-white tracking-tight">
+                        Seating &amp; Floor Plans
+                      </h1>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Design multi-building floor schematics, map employee desks, and inspect assigned IT hardware inventory.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+                <SeatingPlanView
+                  organizations={organizations}
+                  users={availableUsers}
+                  assets={assets}
+                  currentUser={currentUser}
+                  currentUserRole={currentUser.role}
+                  onUpdateAsset={handleUpdateAsset}
+                  onRefreshAssets={async () => {
+                    const latest = await api.getAssets();
+                    setAssets(latest);
+                  }}
+                />
+              </div>
             )}
 
             {activeView === 'kb' && (

@@ -5,7 +5,7 @@ import net from 'net';
 import os from 'os';
 import fs from 'fs';
 import path from 'path';
-import { db, DB_FILE } from './db';
+import { db, DB_FILE, createOfficeFloorTemplateCells } from './db';
 import { emailService } from './emailService';
 import { calculateSlaDeadlines, evaluateSlaStatus } from './slaEngine';
 import { runAutomations } from './automationEngine';
@@ -41,6 +41,10 @@ import {
   TechnicianAssignedTask,
   PortalAnnouncement,
   ApprovalRequest,
+  SeatingBuilding,
+  SeatingFloor,
+  SeatingCell,
+  SeatingCellKind,
 } from '../src/types';
 
 export const apiRouter = Router();
@@ -1356,6 +1360,7 @@ const computeOrganizationStorageStats = (org: Organization) => {
   const locations = db.get('locations') || [];
   const teams = db.get('teams') || [];
   const assets = db.get('assets') || [];
+  const seatingBuildings = db.get('seatingBuildings') || [];
 
   const orgTickets = tickets.filter((t) => t.organizationId === org.id);
   const orgTicketIds = new Set(orgTickets.map((t) => t.id));
@@ -1366,6 +1371,7 @@ const computeOrganizationStorageStats = (org: Organization) => {
   const orgLocations = locations.filter((l) => l.organizationId === org.id);
   const orgLocIds = new Set(orgLocations.map((l) => l.id));
   const orgTeams = teams.filter((t) => t.organizationId === org.id);
+  const orgSeatingBuildings = seatingBuildings.filter((b) => b.organizationId === org.id);
 
   const orgComments = comments.filter((c) => orgTicketIds.has(c.ticketId));
   const orgTasks = tasks.filter((t) => orgTicketIds.has(t.ticketId));
@@ -1400,6 +1406,7 @@ const computeOrganizationStorageStats = (org: Organization) => {
   addSerializedBytes(orgLocations);
   addSerializedBytes(orgTeams);
   addSerializedBytes(orgAssets);
+  addSerializedBytes(orgSeatingBuildings);
 
   // Include external attachment byte sizes (skip data: URIs already counted inside ticket JSON)
   for (const ticket of orgTickets) {
@@ -6088,4 +6095,484 @@ apiRouter.delete('/announcements/:id', (req: Request, res: Response) => {
 
   res.json({ success: true, deletedAnnouncementId: id });
 });
+
+// -------------------------------------------------------------
+// Seating Arrangement & Floor Plan Schema Management
+// -------------------------------------------------------------
+const SEATING_VIEWER_ROLES: User['role'][] = ['superadmin', 'admin'];
+const SEATING_MANAGER_ROLES: User['role'][] = ['superadmin', 'admin'];
+const VALID_SEATING_CELL_KINDS: SeatingCellKind[] = [
+  'seat',
+  'meeting_cabin',
+  'conference_room',
+  'entry',
+  'lift',
+  'server_room',
+  'pantry',
+  'washroom_m',
+  'washroom_f',
+  'wall',
+  'custom_zone',
+];
+
+function createDeskRowsCells(floorPrefix: string, rows: number, cols: number, targetSeats: number): SeatingCell[] {
+  const cells: SeatingCell[] = [];
+  let count = 0;
+  const maxSeats = Math.max(1, Math.min(targetSeats, rows * cols));
+  for (let r = 0; r < rows && count < maxSeats; r++) {
+    // Leave every 3rd row as a walking aisle so desk rows stay realistic
+    if (r % 3 === 2 && rows >= 6) continue;
+    for (let c = 0; c < cols && count < maxSeats; c++) {
+      // Leave central aisle column
+      if (cols >= 8 && c === Math.floor(cols / 2)) continue;
+      count += 1;
+      cells.push({
+        id: `cell-${floorPrefix.toLowerCase()}-r${r}-c${c}`,
+        row: r,
+        col: c,
+        rowSpan: 1,
+        colSpan: 1,
+        kind: 'seat',
+        seatCode: `${floorPrefix}-D${String(count).padStart(2, '0')}`,
+      });
+    }
+  }
+  return cells;
+}
+
+const MAX_SEATING_GRID_DIM = 150;
+const MAX_SEATING_CELLS = MAX_SEATING_GRID_DIM * MAX_SEATING_GRID_DIM;
+
+function sanitizeSeatingCells(rawCells: unknown, rows: number, cols: number): SeatingCell[] {
+  if (!Array.isArray(rawCells)) return [];
+  const result: SeatingCell[] = [];
+  const seenIds = new Set<string>();
+  const hexColorRegex = /^#[0-9a-fA-F]{6}$/;
+
+  for (let i = 0; i < rawCells.length && result.length < MAX_SEATING_CELLS; i++) {
+    const item = rawCells[i] as Record<string, unknown>;
+    if (!item || typeof item !== 'object') continue;
+    const row = Number(item.row);
+    const col = Number(item.col);
+    if (!Number.isInteger(row) || !Number.isInteger(col) || row < 0 || col < 0 || row >= rows || col >= cols) {
+      continue;
+    }
+    const kind = typeof item.kind === 'string' && (VALID_SEATING_CELL_KINDS as string[]).includes(item.kind)
+      ? (item.kind as SeatingCellKind)
+      : 'seat';
+    const rowSpan = Math.max(1, Math.min(rows - row, Math.floor(Number(item.rowSpan) || 1)));
+    const colSpan = Math.max(1, Math.min(cols - col, Math.floor(Number(item.colSpan) || 1)));
+    const baseId = typeof item.id === 'string' && item.id.trim() ? item.id.trim().slice(0, 80) : `cell-r${row}-c${col}`;
+    const id = seenIds.has(baseId) ? `${baseId}-${i}` : baseId;
+    seenIds.add(id);
+
+    const cell: SeatingCell = {
+      id,
+      row,
+      col,
+      rowSpan,
+      colSpan,
+      kind,
+    };
+
+    if (typeof item.seatCode === 'string' && item.seatCode.trim()) {
+      cell.seatCode = item.seatCode.trim().slice(0, 40);
+    }
+    if (typeof item.label === 'string' && item.label.trim()) {
+      cell.label = item.label.trim().slice(0, 80);
+    }
+    if (typeof item.assignedUserId === 'string' && item.assignedUserId.trim()) {
+      cell.assignedUserId = item.assignedUserId.trim().slice(0, 80);
+    }
+    if (typeof item.assignedUserName === 'string' && item.assignedUserName.trim()) {
+      cell.assignedUserName = item.assignedUserName.trim().slice(0, 120);
+    }
+    if (typeof item.customColor === 'string' && hexColorRegex.test(item.customColor.trim())) {
+      cell.customColor = item.customColor.trim();
+    }
+    if (typeof item.notes === 'string' && item.notes.trim()) {
+      cell.notes = item.notes.trim().slice(0, 300);
+    }
+    result.push(cell);
+  }
+  return result;
+}
+
+apiRouter.get('/seating/buildings', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor || !SEATING_VIEWER_ROLES.includes(actor.role)) {
+    return res.status(403).json({ error: 'Forbidden: Only Administrators can view seating floor plans.' });
+  }
+
+  const organizationId = typeof req.query.organizationId === 'string' ? req.query.organizationId.trim() : '';
+  const buildings = db.get('seatingBuildings') || [];
+  const filtered = organizationId
+    ? buildings.filter((b) => b.organizationId === organizationId)
+    : buildings;
+  res.json(filtered);
+});
+
+apiRouter.post('/seating/buildings', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor || !SEATING_MANAGER_ROLES.includes(actor.role)) {
+    return res.status(403).json({ error: 'Forbidden: Only Administrators can create seating buildings.' });
+  }
+
+  const {
+    organizationId,
+    name,
+    address,
+    totalCapacity,
+    notes,
+    initialFloorCount,
+    defaultFloorCapacity,
+    layoutPreset,
+  } = req.body || {};
+
+  const trimmedName = typeof name === 'string' ? name.trim() : '';
+  if (!trimmedName) {
+    return res.status(400).json({ error: 'Building / House name is required.' });
+  }
+
+  const organizations = db.get('organizations') || [];
+  const targetOrg = organizations.find((o) => o.id === organizationId) || organizations[0];
+  if (!targetOrg) {
+    return res.status(400).json({ error: 'A valid organization is required to create a seating building.' });
+  }
+
+  const floorCount = Math.max(1, Math.min(30, Math.floor(Number(initialFloorCount) || 1)));
+  const perFloorCap = Math.max(1, Math.min(5000, Math.floor(Number(defaultFloorCapacity) || 100)));
+  const computedTotalCap =
+    totalCapacity !== undefined && Number.isFinite(Number(totalCapacity)) && Number(totalCapacity) > 0
+      ? Math.min(50000, Math.floor(Number(totalCapacity)))
+      : floorCount * perFloorCap;
+
+  const nowIso = new Date().toISOString();
+  const bldgId = `bldg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const preset = typeof layoutPreset === 'string' ? layoutPreset : 'office_template';
+
+  const floors: SeatingFloor[] = [];
+  for (let i = 1; i <= floorCount; i++) {
+    const prefix = `F${i}`;
+    let rows = 12;
+    let cols = 13;
+    let cells: SeatingCell[] = [];
+    if (preset === 'office_template') {
+      cells = createOfficeFloorTemplateCells(prefix, []);
+    } else if (preset === 'desk_rows') {
+      rows = Math.max(10, Math.min(MAX_SEATING_GRID_DIM, Math.ceil(perFloorCap / 10) + 4));
+      cols = 13;
+      cells = createDeskRowsCells(prefix, rows, cols, perFloorCap);
+    } else {
+      rows = 12;
+      cols = 13;
+      cells = [];
+    }
+
+    floors.push({
+      id: `flr-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 5)}`,
+      name: `Floor ${i}`,
+      levelNumber: i,
+      seatingCapacity: perFloorCap,
+      rows,
+      cols,
+      cells,
+      updatedAt: nowIso,
+    });
+  }
+
+  const newBuilding: SeatingBuilding = {
+    id: bldgId,
+    organizationId: targetOrg.id,
+    name: trimmedName.slice(0, 120),
+    address: typeof address === 'string' && address.trim() ? address.trim().slice(0, 200) : undefined,
+    totalCapacity: computedTotalCap,
+    floors,
+    notes: typeof notes === 'string' && notes.trim() ? notes.trim().slice(0, 400) : undefined,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  const existing = db.get('seatingBuildings') || [];
+  db.set('seatingBuildings', [...existing, newBuilding]);
+
+  logAudit(
+    actor,
+    'seating.building_created',
+    'asset',
+    newBuilding.id,
+    `${actor.name} created seating building "${newBuilding.name}" for ${targetOrg.name} (${floors.length} floors, total capacity ${newBuilding.totalCapacity})`
+  );
+
+  res.status(201).json(newBuilding);
+});
+
+apiRouter.patch('/seating/buildings/:id', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor || !SEATING_MANAGER_ROLES.includes(actor.role)) {
+    return res.status(403).json({ error: 'Forbidden: Only Administrators can modify seating buildings.' });
+  }
+
+  const { id } = req.params;
+  const buildings = db.get('seatingBuildings') || [];
+  const idx = buildings.findIndex((b) => b.id === id);
+  if (idx === -1) {
+    return res.status(404).json({ error: 'Seating building not found.' });
+  }
+
+  const existing = buildings[idx];
+  const { name, address, totalCapacity, notes } = req.body || {};
+  const updated: SeatingBuilding = {
+    ...existing,
+    ...(typeof name === 'string' && name.trim() ? { name: name.trim().slice(0, 120) } : {}),
+    ...(address !== undefined ? { address: typeof address === 'string' && address.trim() ? address.trim().slice(0, 200) : undefined } : {}),
+    ...(totalCapacity !== undefined && Number.isFinite(Number(totalCapacity)) && Number(totalCapacity) >= 1
+      ? { totalCapacity: Math.min(50000, Math.floor(Number(totalCapacity))) }
+      : {}),
+    ...(notes !== undefined ? { notes: typeof notes === 'string' && notes.trim() ? notes.trim().slice(0, 400) : undefined } : {}),
+    updatedAt: new Date().toISOString(),
+  };
+
+  buildings[idx] = updated;
+  db.set('seatingBuildings', buildings);
+
+  logAudit(
+    actor,
+    'seating.building_updated',
+    'asset',
+    id,
+    `${actor.name} updated seating building "${updated.name}" (capacity ${updated.totalCapacity})`
+  );
+
+  res.json(updated);
+});
+
+apiRouter.delete('/seating/buildings/:id', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor || !SEATING_MANAGER_ROLES.includes(actor.role)) {
+    return res.status(403).json({ error: 'Forbidden: Only Administrators can delete seating buildings.' });
+  }
+
+  const { id } = req.params;
+  const buildings = db.get('seatingBuildings') || [];
+  const target = buildings.find((b) => b.id === id);
+  if (!target) {
+    return res.status(404).json({ error: 'Seating building not found.' });
+  }
+
+  db.set('seatingBuildings', buildings.filter((b) => b.id !== id));
+  logAudit(actor, 'seating.building_deleted', 'asset', id, `${actor.name} deleted seating building "${target.name}"`);
+  res.json({ success: true, deletedBuildingId: id });
+});
+
+apiRouter.post('/seating/buildings/:buildingId/floors', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor || !SEATING_MANAGER_ROLES.includes(actor.role)) {
+    return res.status(403).json({ error: 'Forbidden: Only Administrators can add floors.' });
+  }
+
+  const { buildingId } = req.params;
+  const buildings = db.get('seatingBuildings') || [];
+  const bIdx = buildings.findIndex((b) => b.id === buildingId);
+  if (bIdx === -1) {
+    return res.status(404).json({ error: 'Seating building not found.' });
+  }
+
+  const building = buildings[bIdx];
+  const { name, levelNumber, seatingCapacity, rows, cols, layoutPreset } = req.body || {};
+  const nextLevel =
+    Number.isInteger(Number(levelNumber)) && Number(levelNumber) >= 0
+      ? Number(levelNumber)
+      : (building.floors.reduce((max, f) => Math.max(max, f.levelNumber || 0), 0) + 1);
+  const floorName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 80) : `Floor ${nextLevel}`;
+  const cap = Math.max(1, Math.min(5000, Math.floor(Number(seatingCapacity) || 100)));
+  const gridRows = Math.max(4, Math.min(MAX_SEATING_GRID_DIM, Math.floor(Number(rows) || 12)));
+  const gridCols = Math.max(4, Math.min(MAX_SEATING_GRID_DIM, Math.floor(Number(cols) || 13)));
+  const prefix = `F${nextLevel}`;
+
+  let cells: SeatingCell[] = [];
+  if (layoutPreset === 'office_template') {
+    cells = createOfficeFloorTemplateCells(prefix, []);
+  } else if (layoutPreset === 'desk_rows') {
+    cells = createDeskRowsCells(prefix, gridRows, gridCols, cap);
+  }
+
+  const nowIso = new Date().toISOString();
+  const newFloor: SeatingFloor = {
+    id: `flr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    name: floorName,
+    levelNumber: nextLevel,
+    seatingCapacity: cap,
+    rows: gridRows,
+    cols: gridCols,
+    cells,
+    updatedAt: nowIso,
+  };
+
+  const nextFloors = [...building.floors, newFloor];
+  const sumFloorCap = nextFloors.reduce((acc, f) => acc + (f.seatingCapacity || 0), 0);
+  const updatedBuilding: SeatingBuilding = {
+    ...building,
+    floors: nextFloors,
+    totalCapacity: Math.max(building.totalCapacity || 0, sumFloorCap),
+    updatedAt: nowIso,
+  };
+
+  buildings[bIdx] = updatedBuilding;
+  db.set('seatingBuildings', buildings);
+
+  logAudit(
+    actor,
+    'seating.floor_added',
+    'asset',
+    newFloor.id,
+    `${actor.name} added ${newFloor.name} (capacity ${newFloor.seatingCapacity}) to ${building.name}`
+  );
+
+  res.status(201).json({ building: updatedBuilding, floor: newFloor });
+});
+
+apiRouter.patch('/seating/buildings/:buildingId/floors/:floorId', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor || !SEATING_MANAGER_ROLES.includes(actor.role)) {
+    return res.status(403).json({ error: 'Forbidden: Only Administrators can edit floor plans.' });
+  }
+
+  const { buildingId, floorId } = req.params;
+  const buildings = db.get('seatingBuildings') || [];
+  const bIdx = buildings.findIndex((b) => b.id === buildingId);
+  if (bIdx === -1) {
+    return res.status(404).json({ error: 'Seating building not found.' });
+  }
+
+  const building = buildings[bIdx];
+  const fIdx = building.floors.findIndex((f) => f.id === floorId);
+  if (fIdx === -1) {
+    return res.status(404).json({ error: 'Floor not found in building.' });
+  }
+
+  const existingFloor = building.floors[fIdx];
+  const { name, levelNumber, seatingCapacity, rows, cols, cells, syncAssetLocations } = req.body || {};
+
+  const nextRows =
+    rows !== undefined && Number.isFinite(Number(rows))
+      ? Math.max(4, Math.min(MAX_SEATING_GRID_DIM, Math.floor(Number(rows))))
+      : existingFloor.rows;
+  const nextCols =
+    cols !== undefined && Number.isFinite(Number(cols))
+      ? Math.max(4, Math.min(MAX_SEATING_GRID_DIM, Math.floor(Number(cols))))
+      : existingFloor.cols;
+  const nextCells =
+    cells !== undefined
+      ? sanitizeSeatingCells(cells, nextRows, nextCols)
+      : sanitizeSeatingCells(existingFloor.cells, nextRows, nextCols);
+
+  const nowIso = new Date().toISOString();
+  const updatedFloor: SeatingFloor = {
+    ...existingFloor,
+    ...(typeof name === 'string' && name.trim() ? { name: name.trim().slice(0, 80) } : {}),
+    ...(levelNumber !== undefined && Number.isInteger(Number(levelNumber)) && Number(levelNumber) >= 0
+      ? { levelNumber: Number(levelNumber) }
+      : {}),
+    ...(seatingCapacity !== undefined && Number.isFinite(Number(seatingCapacity)) && Number(seatingCapacity) >= 1
+      ? { seatingCapacity: Math.min(5000, Math.floor(Number(seatingCapacity))) }
+      : {}),
+    rows: nextRows,
+    cols: nextCols,
+    cells: nextCells,
+    updatedAt: nowIso,
+  };
+
+  const nextFloors = [...building.floors];
+  nextFloors[fIdx] = updatedFloor;
+  const updatedBuilding: SeatingBuilding = {
+    ...building,
+    floors: nextFloors,
+    updatedAt: nowIso,
+  };
+
+  buildings[bIdx] = updatedBuilding;
+  db.set('seatingBuildings', buildings);
+
+  // Optionally sync assigned user asset locationDesk strings with their desk code on this floor
+  let syncedAssetsCount = 0;
+  if (syncAssetLocations) {
+    const userDeskMap = new Map<string, string>();
+    for (const c of updatedFloor.cells) {
+      if (c.kind === 'seat' && c.assignedUserId) {
+        const deskLabel = `${updatedBuilding.name} • ${updatedFloor.name}${c.seatCode ? ` • ${c.seatCode}` : ''}`;
+        userDeskMap.set(c.assignedUserId, deskLabel);
+      }
+    }
+    if (userDeskMap.size > 0) {
+      const assets = db.get('assets') || [];
+      let changed = false;
+      const updatedAssets = assets.map((a) => {
+        const uid = a.assignedUserId || a.assignedToUserId;
+        if (uid && userDeskMap.has(uid)) {
+          const nextDesk = userDeskMap.get(uid)!;
+          if (a.locationDesk !== nextDesk) {
+            changed = true;
+            syncedAssetsCount += 1;
+            return { ...a, locationDesk: nextDesk };
+          }
+        }
+        return a;
+      });
+      if (changed) {
+        db.set('assets', updatedAssets);
+      }
+    }
+  }
+
+  logAudit(
+    actor,
+    'seating.floor_updated',
+    'asset',
+    floorId,
+    `${actor.name} updated floor plan ${updatedBuilding.name} / ${updatedFloor.name} (${updatedFloor.cells.filter((c) => c.kind === 'seat').length} desks)${syncedAssetsCount > 0 ? ` and synced ${syncedAssetsCount} asset desk locations` : ''}`
+  );
+
+  res.json({ building: updatedBuilding, floor: updatedFloor, syncedAssetsCount });
+});
+
+apiRouter.delete('/seating/buildings/:buildingId/floors/:floorId', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor || !SEATING_MANAGER_ROLES.includes(actor.role)) {
+    return res.status(403).json({ error: 'Forbidden: Only Administrators can delete floors.' });
+  }
+
+  const { buildingId, floorId } = req.params;
+  const buildings = db.get('seatingBuildings') || [];
+  const bIdx = buildings.findIndex((b) => b.id === buildingId);
+  if (bIdx === -1) {
+    return res.status(404).json({ error: 'Seating building not found.' });
+  }
+
+  const building = buildings[bIdx];
+  const targetFloor = building.floors.find((f) => f.id === floorId);
+  if (!targetFloor) {
+    return res.status(404).json({ error: 'Floor not found in building.' });
+  }
+
+  const updatedBuilding: SeatingBuilding = {
+    ...building,
+    floors: building.floors.filter((f) => f.id !== floorId),
+    updatedAt: new Date().toISOString(),
+  };
+
+  buildings[bIdx] = updatedBuilding;
+  db.set('seatingBuildings', buildings);
+
+  logAudit(
+    actor,
+    'seating.floor_deleted',
+    'asset',
+    floorId,
+    `${actor.name} removed floor "${targetFloor.name}" from ${building.name}`
+  );
+
+  res.json({ success: true, building: updatedBuilding });
+});
+
 

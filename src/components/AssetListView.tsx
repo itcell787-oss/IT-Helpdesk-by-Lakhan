@@ -54,7 +54,7 @@ interface AssetListViewProps {
   currentUser?: UserType | null;
   technicianAttendance?: LiveAttendanceState | null;
   onCreateAsset: (data: Partial<Asset>) => void;
-  onUpdateAsset?: (id: string, data: Partial<Asset>) => void;
+  onUpdateAsset?: (id: string, data: Partial<Asset>) => Promise<unknown> | void;
   onDeleteAsset?: (assetId: string) => void;
   onBulkDeleteAssets?: (assetIds: string[]) => void;
   onBulkCreateAssets?: (assets: Partial<Asset>[]) => void;

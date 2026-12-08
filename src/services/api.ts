@@ -25,6 +25,8 @@ import {
   TechnicianTaskStatus,
   PortalAnnouncement,
   AnnouncementSeverity,
+  SeatingBuilding,
+  SeatingFloor,
 } from '../types';
 
 function getSessionToken(): string {
@@ -337,6 +339,81 @@ export const api = {
 
   async deleteAsset(id: string): Promise<{ success: boolean; deletedAssetId: string }> {
     return request(`/api/assets/${id}`, {
+      method: 'DELETE',
+    });
+  },
+
+  // Seating Arrangements & Floor Plans
+  async getSeatingBuildings(organizationId?: string): Promise<SeatingBuilding[]> {
+    const query = organizationId ? `?organizationId=${encodeURIComponent(organizationId)}` : '';
+    return request(`/api/seating/buildings${query}`);
+  },
+
+  async createSeatingBuilding(payload: {
+    organizationId: string;
+    name: string;
+    address?: string;
+    totalCapacity?: number;
+    notes?: string;
+    initialFloorCount?: number;
+    defaultFloorCapacity?: number;
+    layoutPreset?: 'office_template' | 'desk_rows' | 'blank';
+  }): Promise<SeatingBuilding> {
+    return request('/api/seating/buildings', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateSeatingBuilding(
+    id: string,
+    payload: Partial<Pick<SeatingBuilding, 'name' | 'address' | 'totalCapacity' | 'notes'>>
+  ): Promise<SeatingBuilding> {
+    return request(`/api/seating/buildings/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteSeatingBuilding(id: string): Promise<{ success: boolean; deletedBuildingId: string }> {
+    return request(`/api/seating/buildings/${id}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async addSeatingFloor(
+    buildingId: string,
+    payload: {
+      name: string;
+      levelNumber?: number;
+      seatingCapacity: number;
+      rows?: number;
+      cols?: number;
+      layoutPreset?: 'office_template' | 'desk_rows' | 'blank';
+    }
+  ): Promise<{ building: SeatingBuilding; floor: SeatingFloor }> {
+    return request(`/api/seating/buildings/${buildingId}/floors`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async updateSeatingFloor(
+    buildingId: string,
+    floorId: string,
+    payload: Partial<SeatingFloor> & { syncAssetLocations?: boolean }
+  ): Promise<{ building: SeatingBuilding; floor: SeatingFloor; syncedAssetsCount?: number }> {
+    return request(`/api/seating/buildings/${buildingId}/floors/${floorId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteSeatingFloor(
+    buildingId: string,
+    floorId: string
+  ): Promise<{ success: boolean; building: SeatingBuilding }> {
+    return request(`/api/seating/buildings/${buildingId}/floors/${floorId}`, {
       method: 'DELETE',
     });
   },
