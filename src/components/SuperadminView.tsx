@@ -4712,7 +4712,7 @@ sudo nginx -t && sudo systemctl reload nginx`}
                   type="number"
                   min={100}
                   max={10485760}
-                  step={256}
+                  step={1}
                   required
                   value={orgQuotaMb}
                   onChange={(e) => setOrgQuotaMb(Number(e.target.value))}
@@ -4865,7 +4865,7 @@ sudo nginx -t && sudo systemctl reload nginx`}
                     type="number"
                     min={100}
                     max={10485760}
-                    step={256}
+                    step={1}
                     required
                     value={editOrgQuotaMb}
                     onChange={(e) => setEditOrgQuotaMb(Number(e.target.value))}
@@ -5001,7 +5001,7 @@ sudo nginx -t && sudo systemctl reload nginx`}
                   type="number"
                   min={100}
                   max={10485760}
-                  step={256}
+                  step={1}
                   required
                   value={quotaTargetMb}
                   onChange={(e) => setQuotaTargetMb(Number(e.target.value))}
