@@ -1808,13 +1808,26 @@ class EmailGatewayService {
       throw new Error('Inbound email-to-ticket generation has been disabled by Super Administrator.');
     }
 
-    // Inbound email tickets default to "Unspecified" organization unless an explicit active organizationId is supplied
+    // Match sender against registered users (case-insensitive, trimmed)
+    let matchedUser = users.find((u) => (u.email || '').trim().toLowerCase() === cleanFrom);
+
+    // Resolve organization:
+    // 1. Explicit active organizationId from payload (if supplied)
+    // 2. Registered user's organization (if sender email matches an existing registered user in a valid org)
+    // 3. "Unspecified" when the sender email is unknown or not assigned to an organization
     const explicitOrg =
       payload.organizationId && payload.organizationId !== UNSPECIFIED_ORG_ID
         ? orgs.find((o) => o.id === payload.organizationId && o.status !== 'suspended')
         : undefined;
-    const resolvedOrgId = explicitOrg ? explicitOrg.id : UNSPECIFIED_ORG_ID;
-    const resolvedOrgName = explicitOrg ? explicitOrg.name : UNSPECIFIED_ORG_NAME;
+    const registeredUserOrg =
+      !explicitOrg &&
+      matchedUser?.organizationId &&
+      matchedUser.organizationId !== UNSPECIFIED_ORG_ID
+        ? orgs.find((o) => o.id === matchedUser!.organizationId)
+        : undefined;
+    const resolvedOrg = explicitOrg || registeredUserOrg;
+    const resolvedOrgId = resolvedOrg ? resolvedOrg.id : UNSPECIFIED_ORG_ID;
+    const resolvedOrgName = resolvedOrg ? resolvedOrg.name : UNSPECIFIED_ORG_NAME;
 
     const ticketId = db.generateTicketId();
     const slaPolicies = db.get('slaPolicies') || [];
@@ -1837,8 +1850,7 @@ class EmailGatewayService {
       if (tech) assignedTechName = tech.name;
     }
 
-    // Ensure requester exists in user directory
-    let matchedUser = users.find((u) => u.email.toLowerCase() === cleanFrom);
+    // Ensure unknown requester exists in user directory (tagged with resolvedOrgId -> Unspecified unless explicit)
     if (!matchedUser) {
       const newUserId = `usr-req-${Date.now().toString(36)}`;
       matchedUser = {
@@ -1867,8 +1879,11 @@ class EmailGatewayService {
       requesterId: matchedUser.id,
       requesterName: matchedUser.name,
       requesterEmail: cleanFrom,
+      requesterEmployeeCode: matchedUser.employeeCode,
       organizationId: resolvedOrgId,
       organizationName: resolvedOrgName,
+      departmentId: matchedUser.departmentId,
+      locationId: matchedUser.locationId,
       assignedTechnicianId: assignedTechId,
       assignedTechnicianName: assignedTechName,
       assignedTeamId,

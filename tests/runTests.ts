@@ -1596,7 +1596,7 @@ async function runTestSuite() {
         reactivateRes.status === 200 && reactivatedOrg.status === 'active'
       );
 
-      // 6. Inbound email ticket defaults to Unspecified organization (NOT lakhanglobal.com)
+      // 6a. Inbound email from an unknown sender defaults to Unspecified organization (NOT lakhanglobal.com)
       const inboundRes = await fetch(`${baseUrl}/api/email/inbound`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1609,11 +1609,47 @@ async function runTestSuite() {
       });
       const inboundJson = (await inboundRes.json()) as any;
       assert(
-        'Inbound email ticket defaults to Unspecified organization instead of lakhanglobal.com',
+        'Inbound email ticket from unknown email defaults to Unspecified organization instead of lakhanglobal.com',
         inboundRes.status === 201 &&
           inboundJson.mode === 'created' &&
           inboundJson.ticket?.organizationId === 'org-unspecified' &&
           inboundJson.ticket?.organizationName === 'Unspecified'
+      );
+
+      // 6b. Inbound email from a user registered with a specific organization automatically links that organization
+      const regEmail = `registered.emp.${Date.now()}@apexdynamics-test.io`;
+      const regOrgUserRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Apex Registered Staff',
+          email: regEmail,
+          employeeCode: 'APX202',
+          organizationId: createdOrg.id,
+          managerId: 'NA',
+          preSharedKey: 'Apex@2026',
+        }),
+      });
+      assert('Registered employee under Apex Dynamics Global organization', regOrgUserRes.status === 201);
+
+      const regInboundRes = await fetch(`${baseUrl}/api/email/inbound`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          from: `Apex Registered Staff <${regEmail.toUpperCase()}>`,
+          subject: 'VPN access request from registered org user',
+          body: 'Please enable my VPN profile.',
+          messageId: `<reg-org-${Date.now()}@apexdynamics-test.io>`,
+        }),
+      });
+      const regInboundJson = (await regInboundRes.json()) as any;
+      assert(
+        'Inbound email ticket from a registered organization user shows their organization instead of Unspecified',
+        regInboundRes.status === 201 &&
+          regInboundJson.mode === 'created' &&
+          regInboundJson.ticket?.organizationId === createdOrg.id &&
+          regInboundJson.ticket?.organizationName === 'Apex Dynamics Global' &&
+          regInboundJson.ticket?.requesterEmployeeCode === 'APX202'
       );
 
       // 7. Staff can classify an Unspecified ticket to a specific organization -> actual storage usage grows automatically

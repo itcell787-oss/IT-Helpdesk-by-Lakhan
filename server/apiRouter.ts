@@ -2229,9 +2229,10 @@ apiRouter.post('/tickets', (req: Request, res: Response) => {
   const now = new Date();
   const { firstResponseDeadline, resolutionDeadline } = calculateSlaDeadlines(priority, slaPolicies, now);
 
+  const normalizedTargetEmail = typeof targetEmail === 'string' ? targetEmail.trim().toLowerCase() : '';
   const matchedUser = users.find(u => 
     (requesterId && u.id === requesterId) || 
-    (targetEmail && u.email.toLowerCase() === targetEmail.toLowerCase())
+    (normalizedTargetEmail && (u.email || '').trim().toLowerCase() === normalizedTargetEmail)
   );
 
   let resolvedAssignedTechId = assignedTechnicianId;
@@ -2265,6 +2266,26 @@ apiRouter.post('/tickets', (req: Request, res: Response) => {
     }
   }
 
+  const resolvedTicketOrg = (() => {
+    if (organizationId && organizationId !== UNSPECIFIED_ORG_ID) {
+      const explicit = organizations.find(o => o.id === organizationId);
+      if (explicit) return { id: explicit.id, name: explicit.name };
+    }
+    if (channel === 'email') {
+      if (matchedUser?.organizationId && matchedUser.organizationId !== UNSPECIFIED_ORG_ID) {
+        const userOrg = organizations.find(o => o.id === matchedUser.organizationId);
+        if (userOrg) return { id: userOrg.id, name: userOrg.name };
+      }
+      return { id: UNSPECIFIED_ORG_ID, name: UNSPECIFIED_ORG_NAME };
+    }
+    const fallbackId = matchedUser?.organizationId || actor?.organizationId || currentOrg?.id || UNSPECIFIED_ORG_ID;
+    if (!fallbackId || fallbackId === UNSPECIFIED_ORG_ID) {
+      return { id: UNSPECIFIED_ORG_ID, name: UNSPECIFIED_ORG_NAME };
+    }
+    const matched = organizations.find(o => o.id === fallbackId);
+    return matched ? { id: matched.id, name: matched.name } : { id: UNSPECIFIED_ORG_ID, name: UNSPECIFIED_ORG_NAME };
+  })();
+
   let newTicket: Ticket = {
     id: ticketId,
     subject,
@@ -2281,16 +2302,8 @@ apiRouter.post('/tickets', (req: Request, res: Response) => {
     requesterName: requesterName || matchedUser?.name || (targetEmail ? targetEmail.split('@')[0] : 'Guest User'),
     requesterEmail: targetEmail || matchedUser?.email || 'guest@portal.local',
     requesterEmployeeCode: req.body.requesterEmployeeCode || matchedUser?.employeeCode || (matchedUser?.name?.toLowerCase().includes('lakhan') ? 'CBPL2045' : undefined),
-    organizationId: (() => {
-      if (organizationId) return organizationId;
-      if (channel === 'email') return UNSPECIFIED_ORG_ID;
-      return matchedUser?.organizationId || actor?.organizationId || currentOrg?.id || UNSPECIFIED_ORG_ID;
-    })(),
-    organizationName: (() => {
-      const resolvedId = organizationId || (channel === 'email' ? UNSPECIFIED_ORG_ID : (matchedUser?.organizationId || actor?.organizationId || currentOrg?.id || UNSPECIFIED_ORG_ID));
-      if (!resolvedId || resolvedId === UNSPECIFIED_ORG_ID) return UNSPECIFIED_ORG_NAME;
-      return organizations.find(o => o.id === resolvedId)?.name || UNSPECIFIED_ORG_NAME;
-    })(),
+    organizationId: resolvedTicketOrg.id,
+    organizationName: resolvedTicketOrg.name,
     departmentId: departmentId || matchedUser?.departmentId,
     locationId: locationId || matchedUser?.locationId,
     locationDesk: locationDesk || req.body.customFields?.locationDesk || customFields?.locationDesk || 'Desk #1',
