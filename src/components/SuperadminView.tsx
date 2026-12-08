@@ -48,6 +48,7 @@ import {
   BookOpen,
   FileText,
   Megaphone,
+  Power,
 } from 'lucide-react';
 import { Organization, AuditLog, User as UserType, UserRole, ServiceCatalogItem, SatisfactionSurvey, SlaPolicy, DefaultEmailGatewayConfig, Ticket, CustomFieldDefinition, PortalAnnouncement, AnnouncementSeverity } from '../types';
 import { api } from '../services/api';
@@ -77,9 +78,9 @@ interface SuperadminViewProps {
     backgroundWorkerStatus: string;
     databaseSizeKb: number;
   };
-  onCreateOrganization?: (data: Partial<Organization>) => void;
-  onUpdateOrganization?: (id: string, data: Partial<Organization>) => void;
-  onDeleteOrganization?: (id: string) => void;
+  onCreateOrganization?: (data: Partial<Organization>) => Promise<any> | void;
+  onUpdateOrganization?: (id: string, data: Partial<Organization>) => Promise<any> | void;
+  onDeleteOrganization?: (id: string) => Promise<any> | void;
   onCreateAgent?: (data: Partial<UserType>) => void;
   onUpdateUser?: (id: string, data: Partial<UserType>) => void;
   onDeleteUser?: (id: string) => void;
@@ -799,7 +800,49 @@ export const SuperadminView: React.FC<SuperadminViewProps> = ({
   const [orgName, setOrgName] = useState('');
   const [orgDomain, setOrgDomain] = useState('');
   const [orgPlan, setOrgPlan] = useState<'starter' | 'professional' | 'enterprise'>('professional');
-  const [orgStorageMb, setOrgStorageMb] = useState(500);
+  const [orgStatus, setOrgStatus] = useState<'active' | 'suspended'>('active');
+  const [orgQuotaMb, setOrgQuotaMb] = useState(5120);
+  const [orgPsk, setOrgPsk] = useState('');
+  const [orgSupportEmail, setOrgSupportEmail] = useState('');
+
+  // Organization management states (filter, modify, storage quota, feedback)
+  const [orgStatusFilter, setOrgStatusFilter] = useState<'all' | 'active' | 'suspended'>('all');
+  const [orgActionFeedback, setOrgActionFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [orgBusyId, setOrgBusyId] = useState<string | null>(null);
+
+  // Modify Organization modal state
+  const [orgToEdit, setOrgToEdit] = useState<Organization | null>(null);
+  const [editOrgName, setEditOrgName] = useState('');
+  const [editOrgDomain, setEditOrgDomain] = useState('');
+  const [editOrgPlan, setEditOrgPlan] = useState<'starter' | 'professional' | 'enterprise'>('professional');
+  const [editOrgStatus, setEditOrgStatus] = useState<'active' | 'suspended'>('active');
+  const [editOrgQuotaMb, setEditOrgQuotaMb] = useState(5120);
+  const [editOrgUsedMb, setEditOrgUsedMb] = useState(0);
+  const [editOrgPsk, setEditOrgPsk] = useState('');
+  const [editOrgSupportEmail, setEditOrgSupportEmail] = useState('');
+  const [editOrgNotes, setEditOrgNotes] = useState('');
+
+  // Manage / Increase Storage Quota modal state
+  const [orgForQuota, setOrgForQuota] = useState<Organization | null>(null);
+  const [quotaTargetMb, setQuotaTargetMb] = useState(5120);
+
+  // Helper to resolve storage quota in MB and format cleanly
+  const getOrgQuotaMb = (org: Organization) =>
+    typeof org.storageQuotaMb === 'number' && Number.isFinite(org.storageQuotaMb) && org.storageQuotaMb >= 100
+      ? org.storageQuotaMb
+      : org.plan === 'enterprise'
+      ? 25600
+      : org.plan === 'professional'
+      ? 10240
+      : 5120;
+
+  const formatStorageSize = (mb: number) => {
+    if (mb >= 1024) {
+      const gb = mb / 1024;
+      return `${Number.isInteger(gb) ? gb : gb.toFixed(1)} GB`;
+    }
+    return `${Math.round(mb)} MB`;
+  };
 
   // New Agent form state
   const [agentName, setAgentName] = useState('');
@@ -812,10 +855,19 @@ export const SuperadminView: React.FC<SuperadminViewProps> = ({
 
   // Filtered lists
   const filteredOrganizations = organizations.filter((org) => {
+    const matchesStatus =
+      orgStatusFilter === 'all' ||
+      (orgStatusFilter === 'active' ? org.status !== 'suspended' : org.status === 'suspended');
+    if (!matchesStatus) return false;
     if (!searchTenant) return true;
     const q = searchTenant.toLowerCase();
     return org.name.toLowerCase().includes(q) || org.domain.toLowerCase().includes(q) || org.id.toLowerCase().includes(q);
   });
+
+  const activeOrganizationsCount = organizations.filter((o) => o.status !== 'suspended').length;
+  const suspendedOrganizationsCount = organizations.filter((o) => o.status === 'suspended').length;
+  const totalAllocatedQuotaMb = organizations.reduce((acc, o) => acc + getOrgQuotaMb(o), 0);
+  const totalUsedStorageMb = organizations.reduce((acc, o) => acc + (o.storageUsedMb || 0), 0);
 
   const agentsList = users.filter((u) => u.role === 'technician' || u.role === 'manager' || u.role === 'admin' || u.role === 'superadmin');
   const filteredAgents = agentsList.filter((a) => {
@@ -840,18 +892,120 @@ export const SuperadminView: React.FC<SuperadminViewProps> = ({
     );
   });
 
-  const handleCreateOrgSubmit = (e: React.FormEvent) => {
+  const openEditOrgModal = (org: Organization) => {
+    setOrgToEdit(org);
+    setEditOrgName(org.name);
+    setEditOrgDomain(org.domain);
+    setEditOrgPlan(org.plan);
+    setEditOrgStatus(org.status === 'suspended' ? 'suspended' : 'active');
+    setEditOrgQuotaMb(getOrgQuotaMb(org));
+    setEditOrgUsedMb(org.storageUsedMb || 0);
+    setEditOrgPsk(org.preSharedKey || org.systemSettings?.preSharedKey || '');
+    setEditOrgSupportEmail(org.branding?.supportEmail || `help@${org.domain}`);
+    setEditOrgNotes(org.notes || '');
+    setOrgActionFeedback(null);
+  };
+
+  const openQuotaModal = (org: Organization) => {
+    setOrgForQuota(org);
+    setQuotaTargetMb(getOrgQuotaMb(org));
+    setOrgActionFeedback(null);
+  };
+
+  const handleCreateOrgSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!orgName || !orgDomain || !onCreateOrganization) return;
-    onCreateOrganization({
-      name: orgName,
-      domain: orgDomain,
-      plan: orgPlan,
-      storageUsedMb: Number(orgStorageMb),
-    });
-    setShowOrgModal(false);
-    setOrgName('');
-    setOrgDomain('');
+    setOrgActionFeedback(null);
+    try {
+      await onCreateOrganization({
+        name: orgName.trim(),
+        domain: orgDomain.trim().toLowerCase(),
+        plan: orgPlan,
+        status: orgStatus,
+        storageQuotaMb: Math.max(100, Number(orgQuotaMb) || 5120),
+        storageUsedMb: 0,
+        preSharedKey: orgPsk.trim() || undefined,
+        ...(orgSupportEmail.trim() ? { supportEmail: orgSupportEmail.trim() } as any : {}),
+      });
+      setOrgActionFeedback({ type: 'success', text: `Organization "${orgName.trim()}" created with ${formatStorageSize(Math.max(100, Number(orgQuotaMb) || 5120))} storage quota.` });
+      setShowOrgModal(false);
+      setOrgName('');
+      setOrgDomain('');
+      setOrgPlan('professional');
+      setOrgStatus('active');
+      setOrgQuotaMb(5120);
+      setOrgPsk('');
+      setOrgSupportEmail('');
+    } catch (err: any) {
+      setOrgActionFeedback({ type: 'error', text: err?.message || 'Failed to create organization.' });
+    }
+  };
+
+  const handleUpdateOrgSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!orgToEdit || !onUpdateOrganization) return;
+    setOrgBusyId(orgToEdit.id);
+    setOrgActionFeedback(null);
+    try {
+      await onUpdateOrganization(orgToEdit.id, {
+        name: editOrgName.trim(),
+        domain: editOrgDomain.trim().toLowerCase(),
+        plan: editOrgPlan,
+        status: editOrgStatus,
+        storageQuotaMb: Math.max(100, Number(editOrgQuotaMb) || 5120),
+        storageUsedMb: Math.max(0, Number(editOrgUsedMb) || 0),
+        preSharedKey: editOrgPsk.trim(),
+        notes: editOrgNotes.trim(),
+        branding: {
+          ...orgToEdit.branding,
+          supportEmail: editOrgSupportEmail.trim() || orgToEdit.branding?.supportEmail || `help@${editOrgDomain.trim().toLowerCase()}`,
+        },
+      });
+      setOrgActionFeedback({ type: 'success', text: `Updated organization "${editOrgName.trim()}".` });
+      setOrgToEdit(null);
+    } catch (err: any) {
+      setOrgActionFeedback({ type: 'error', text: err?.message || 'Failed to modify organization.' });
+    } finally {
+      setOrgBusyId(null);
+    }
+  };
+
+  const handleSaveQuotaSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!orgForQuota || !onUpdateOrganization) return;
+    setOrgBusyId(orgForQuota.id);
+    setOrgActionFeedback(null);
+    try {
+      const nextQuota = Math.max(100, Math.round(Number(quotaTargetMb) || getOrgQuotaMb(orgForQuota)));
+      await onUpdateOrganization(orgForQuota.id, { storageQuotaMb: nextQuota });
+      setOrgActionFeedback({
+        type: 'success',
+        text: `Storage quota for "${orgForQuota.name}" updated to ${formatStorageSize(nextQuota)} (${nextQuota.toLocaleString()} MB).`,
+      });
+      setOrgForQuota(null);
+    } catch (err: any) {
+      setOrgActionFeedback({ type: 'error', text: err?.message || 'Failed to update storage quota.' });
+    } finally {
+      setOrgBusyId(null);
+    }
+  };
+
+  const handleToggleOrgStatus = async (org: Organization) => {
+    if (!onUpdateOrganization) return;
+    const nextStatus: 'active' | 'suspended' = org.status === 'suspended' ? 'active' : 'suspended';
+    setOrgBusyId(org.id);
+    setOrgActionFeedback(null);
+    try {
+      await onUpdateOrganization(org.id, { status: nextStatus });
+      setOrgActionFeedback({
+        type: 'success',
+        text: `Organization "${org.name}" has been ${nextStatus === 'active' ? 'activated' : 'deactivated (suspended)'}.`,
+      });
+    } catch (err: any) {
+      setOrgActionFeedback({ type: 'error', text: err?.message || 'Failed to update organization status.' });
+    } finally {
+      setOrgBusyId(null);
+    }
   };
 
   const handleCreateAgentSubmit = (e: React.FormEvent) => {
@@ -891,7 +1045,7 @@ export const SuperadminView: React.FC<SuperadminViewProps> = ({
             </div>
 
             <p className="text-xs text-slate-700 dark:text-slate-300">
-              Are you sure you want to permanently delete organization <span className="font-semibold text-slate-900 dark:text-white">&ldquo;{orgToDelete.name}&rdquo;</span> ({orgToDelete.domain})? This cannot be undone.
+              Are you sure you want to permanently delete organization <span className="font-semibold text-slate-900 dark:text-white">&ldquo;{orgToDelete.name}&rdquo;</span> ({orgToDelete.domain})? Any existing tickets linked to this organization will be preserved and set to <span className="font-semibold text-slate-900 dark:text-white">Unspecified</span>. This cannot be undone.
             </p>
 
             <div className="flex items-center justify-end gap-2.5 pt-2">
@@ -904,10 +1058,19 @@ export const SuperadminView: React.FC<SuperadminViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
                   if (onDeleteOrganization) {
-                    onDeleteOrganization(orgToDelete.id);
-                    setOrgToDelete(null);
+                    setOrgBusyId(orgToDelete.id);
+                    try {
+                      await onDeleteOrganization(orgToDelete.id);
+                      setOrgActionFeedback({ type: 'success', text: `Deleted organization "${orgToDelete.name}".` });
+                      setOrgToDelete(null);
+                    } catch (err: any) {
+                      setOrgActionFeedback({ type: 'error', text: err?.message || 'Failed to delete organization.' });
+                      setOrgToDelete(null);
+                    } finally {
+                      setOrgBusyId(null);
+                    }
                   }
                 }}
                 className="px-4 py-1.5 text-xs font-semibold rounded-lg text-white bg-rose-600 hover:bg-rose-500 shadow-sm transition-all cursor-pointer"
@@ -2569,20 +2732,88 @@ export const SuperadminView: React.FC<SuperadminViewProps> = ({
       {/* TAB 1: Organizations Management */}
       {activeTab === 'tenants' && (
         <div className="space-y-4">
+          {/* Summary KPI Strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="glass-panel rounded-xl p-3.5 border border-slate-200 dark:border-white/10">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">Total Organizations</div>
+              <div className="text-xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">{organizations.length}</div>
+            </div>
+            <div className="glass-panel rounded-xl p-3.5 border border-emerald-200/70 dark:border-emerald-500/20">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">Active</div>
+              <div className="text-xl font-bold text-emerald-700 dark:text-emerald-300 mt-1 tabular-nums">{activeOrganizationsCount}</div>
+            </div>
+            <div className="glass-panel rounded-xl p-3.5 border border-amber-200/70 dark:border-amber-500/20">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-700 dark:text-amber-400">Deactivated</div>
+              <div className="text-xl font-bold text-amber-700 dark:text-amber-300 mt-1 tabular-nums">{suspendedOrganizationsCount}</div>
+            </div>
+            <div className="glass-panel rounded-xl p-3.5 border border-violet-200/70 dark:border-violet-500/20">
+              <div className="text-[10px] font-semibold uppercase tracking-wider text-violet-700 dark:text-violet-400">Allocated Storage</div>
+              <div className="text-xl font-bold text-slate-900 dark:text-white mt-1 tabular-nums">
+                {formatStorageSize(totalAllocatedQuotaMb)}
+              </div>
+              <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
+                {formatStorageSize(totalUsedStorageMb)} used across tenants
+              </div>
+            </div>
+          </div>
+
+          {orgActionFeedback && (
+            <div
+              className={`px-3.5 py-2.5 rounded-xl border text-xs font-medium flex items-center justify-between gap-2 ${
+                orgActionFeedback.type === 'success'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700/60 text-emerald-800 dark:text-emerald-200'
+                  : 'bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-700/60 text-rose-800 dark:text-rose-200'
+              }`}
+            >
+              <span>{orgActionFeedback.text}</span>
+              <button
+                type="button"
+                onClick={() => setOrgActionFeedback(null)}
+                className="p-0.5 rounded hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+                aria-label="Dismiss message"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="relative flex-1 max-w-md">
-              <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
-              <input
-                type="text"
-                placeholder="Search organizations by name or domain..."
-                value={searchTenant}
-                onChange={(e) => setSearchTenant(e.target.value)}
-                className="w-full pl-9 pr-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950/60 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-violet-500"
-              />
+            <div className="flex flex-wrap items-center gap-2 flex-1">
+              <div className="relative flex-1 min-w-[220px] max-w-md">
+                <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
+                <input
+                  type="text"
+                  placeholder="Search organizations by name, domain, or ID..."
+                  value={searchTenant}
+                  onChange={(e) => setSearchTenant(e.target.value)}
+                  className="w-full pl-9 pr-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950/60 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-violet-500"
+                />
+              </div>
+
+              <div className="inline-flex rounded-lg border border-slate-200 dark:border-white/10 bg-slate-100/80 dark:bg-slate-900/70 p-0.5 text-[11px] font-semibold">
+                {(['all', 'active', 'suspended'] as const).map((statusKey) => (
+                  <button
+                    key={statusKey}
+                    type="button"
+                    onClick={() => setOrgStatusFilter(statusKey)}
+                    className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer ${
+                      orgStatusFilter === statusKey
+                        ? 'bg-white dark:bg-slate-800 text-violet-700 dark:text-violet-300 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {statusKey === 'all' ? 'All' : statusKey === 'active' ? 'Active' : 'Deactivated'}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <button
-              onClick={() => setShowOrgModal(true)}
+              type="button"
+              onClick={() => {
+                setOrgActionFeedback(null);
+                setShowOrgModal(true);
+              }}
               className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-violet-600 hover:bg-violet-500 rounded-lg shadow-sm transition-all cursor-pointer whitespace-nowrap"
             >
               <Plus className="w-4 h-4" /> Create Organization
@@ -2594,47 +2825,166 @@ export const SuperadminView: React.FC<SuperadminViewProps> = ({
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-100 dark:bg-slate-900/90 text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-white/10 uppercase tracking-wider font-semibold text-[10px]">
                   <tr>
-                    <th className="py-3 px-3">Organization Name</th>
+                    <th className="py-3 px-3">Organization</th>
                     <th className="py-3 px-3">Domain</th>
                     <th className="py-3 px-3">Tier Plan</th>
                     <th className="py-3 px-3">Storage Quota</th>
-                    <th className="py-3 px-3">Ticket Volume</th>
+                    <th className="py-3 px-3">Tickets</th>
                     <th className="py-3 px-3">Status</th>
                     <th className="py-3 px-3 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-white/5">
-                  {filteredOrganizations.map((org) => (
-                    <tr key={org.id} className="hover:bg-slate-100/70 dark:hover:bg-white/5 transition-colors">
-                      <td className="py-3 px-3">
-                        <div className="font-semibold text-slate-900 dark:text-white">{org.name}</div>
-                        <div className="text-[10px] font-mono text-cyan-600 dark:text-cyan-400">{org.id}</div>
-                      </td>
-                      <td className="py-3 px-3 font-mono text-slate-700 dark:text-slate-300">{org.domain}</td>
-                      <td className="py-3 px-3">
-                        <span className="capitalize px-2 py-0.5 rounded text-[10px] font-mono bg-violet-100 dark:bg-violet-950/50 text-violet-700 dark:text-violet-300 border border-violet-300 dark:border-violet-800/40">
-                          {org.plan}
-                        </span>
-                      </td>
-                      <td className="py-3 px-3 font-mono text-slate-700 dark:text-slate-300">{org.storageUsedMb} MB / 5 GB</td>
-                      <td className="py-3 px-3 font-mono text-slate-700 dark:text-slate-300 tabular-nums">{org.ticketCount}</td>
-                      <td className="py-3 px-3">
-                        <span className="text-emerald-600 dark:text-emerald-400 font-semibold capitalize font-mono text-[11px]">
-                          ● {org.status}
-                        </span>
-                      </td>
-                      <td className="py-3 px-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => setOrgToDelete(org)}
-                          className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
-                          title={`Delete organization ${org.name}`}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                  {filteredOrganizations.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-8 text-center text-slate-500 dark:text-slate-400">
+                        No organizations match the current search or filter.
                       </td>
                     </tr>
-                  ))}
+                  ) : (
+                    filteredOrganizations.map((org) => {
+                      const quotaMb = getOrgQuotaMb(org);
+                      const usedMb = org.storageUsedMb || 0;
+                      const usagePct = Math.min(100, Math.round((usedMb / Math.max(1, quotaMb)) * 100));
+                      const isSuspended = org.status === 'suspended';
+                      const isSoleActive = !isSuspended && activeOrganizationsCount <= 1;
+                      const isOnlyOrg = organizations.length <= 1;
+                      const isBusy = orgBusyId === org.id;
+
+                      return (
+                        <tr
+                          key={org.id}
+                          className={`hover:bg-slate-100/70 dark:hover:bg-white/5 transition-colors ${
+                            isSuspended ? 'opacity-75 bg-slate-50/60 dark:bg-slate-900/30' : ''
+                          }`}
+                        >
+                          <td className="py-3 px-3">
+                            <div className="font-semibold text-slate-900 dark:text-white flex items-center gap-1.5">
+                              <span>{org.name}</span>
+                              {org.preSharedKey && (
+                                <span
+                                  className="px-1.5 py-0.5 rounded text-[9px] font-mono font-bold bg-cyan-100 dark:bg-cyan-950/60 text-cyan-800 dark:text-cyan-300 border border-cyan-300/70 dark:border-cyan-800/50"
+                                  title="Custom Pre-Shared Key configured"
+                                >
+                                  PSK
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] font-mono text-cyan-600 dark:text-cyan-400">{org.id}</div>
+                            {org.notes && (
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate max-w-[220px]" title={org.notes}>
+                                {org.notes}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="font-mono text-slate-700 dark:text-slate-300">{org.domain}</div>
+                            {org.branding?.supportEmail && (
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate max-w-[180px]">
+                                {org.branding.supportEmail}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-3">
+                            <span className="capitalize px-2 py-0.5 rounded text-[10px] font-mono bg-violet-100 dark:bg-violet-950/50 text-violet-700 dark:text-violet-300 border border-violet-300 dark:border-violet-800/40">
+                              {org.plan}
+                            </span>
+                          </td>
+                          <td className="py-3 px-3 min-w-[185px]">
+                            <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-slate-700 dark:text-slate-300">
+                              <span>
+                                {formatStorageSize(usedMb)} / <strong className="text-slate-900 dark:text-white">{formatStorageSize(quotaMb)}</strong>
+                              </span>
+                              <span className="text-[10px] text-slate-500 dark:text-slate-400">{usagePct}%</span>
+                            </div>
+                            <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden mt-1">
+                              <div
+                                className={`h-full rounded-full transition-all ${
+                                  usagePct >= 90 ? 'bg-rose-500' : usagePct >= 70 ? 'bg-amber-500' : 'bg-emerald-500'
+                                }`}
+                                style={{ width: `${Math.max(usagePct > 0 ? 4 : 0, usagePct)}%` }}
+                              />
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 font-mono text-slate-700 dark:text-slate-300 tabular-nums">{org.ticketCount}</td>
+                          <td className="py-3 px-3">
+                            {isSuspended ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700/60 font-semibold font-mono text-[10px]">
+                                ● Deactivated
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700/60 font-semibold font-mono text-[10px]">
+                                ● Active
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 text-right">
+                            <div className="inline-flex items-center justify-end gap-1.5 flex-wrap">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => openEditOrgModal(org)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-white/5 hover:bg-violet-100 dark:hover:bg-violet-950/60 hover:text-violet-700 dark:hover:text-violet-300 border border-slate-200 dark:border-white/10 transition-colors cursor-pointer disabled:opacity-50"
+                                title={`Modify ${org.name}`}
+                              >
+                                <Edit2 className="w-3 h-3" />
+                                <span>Modify</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => openQuotaModal(org)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold text-cyan-800 dark:text-cyan-300 bg-cyan-50 dark:bg-cyan-950/40 hover:bg-cyan-100 dark:hover:bg-cyan-900/60 border border-cyan-200 dark:border-cyan-800/50 transition-colors cursor-pointer disabled:opacity-50"
+                                title={`Increase or manage storage quota for ${org.name}`}
+                              >
+                                <HardDrive className="w-3 h-3" />
+                                <span>Quota</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={isBusy || isSoleActive}
+                                onClick={() => handleToggleOrgStatus(org)}
+                                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                                  isSuspended
+                                    ? 'text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 border-emerald-200 dark:border-emerald-800/50'
+                                    : 'text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/60 border-amber-200 dark:border-amber-800/50'
+                                }`}
+                                title={
+                                  isSoleActive
+                                    ? 'Cannot deactivate the only active organization'
+                                    : isSuspended
+                                    ? `Activate ${org.name}`
+                                    : `Deactivate ${org.name}`
+                                }
+                              >
+                                <Power className="w-3 h-3" />
+                                <span>{isSuspended ? 'Activate' : 'Deactivate'}</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={isBusy || isOnlyOrg || isSoleActive}
+                                onClick={() => setOrgToDelete(org)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 dark:hover:bg-rose-900/60 border border-rose-200 dark:border-rose-800/50 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                title={
+                                  isOnlyOrg
+                                    ? 'Cannot delete the only organization'
+                                    : isSoleActive
+                                    ? 'Activate another organization before deleting this one'
+                                    : `Delete organization ${org.name}`
+                                }
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>Delete</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>
@@ -4279,34 +4629,45 @@ sudo nginx -t && sudo systemctl reload nginx`}
       {showOrgModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
           <div className="glass-modal max-w-lg w-full p-6 rounded-2xl border border-slate-200 dark:border-white/15 space-y-4">
-            <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-              <Building className="w-5 h-5 text-violet-600 dark:text-violet-400" />
-              Provision New Customer Organization
-            </h3>
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Building className="w-5 h-5 text-violet-600 dark:text-violet-400" />
+                Provision New Customer Organization
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowOrgModal(false)}
+                className="p-1 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
 
             <form onSubmit={handleCreateOrgSubmit} className="space-y-3">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Organization Name *</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g. Apex Dynamics Ltd"
-                  value={orgName}
-                  onChange={(e) => setOrgName(e.target.value)}
-                  className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100"
-                />
-              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Organization Name *</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g. Apex Dynamics Ltd"
+                    value={orgName}
+                    onChange={(e) => setOrgName(e.target.value)}
+                    className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100"
+                  />
+                </div>
 
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Domain *</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="e.g. apexdynamics.io"
-                  value={orgDomain}
-                  onChange={(e) => setOrgDomain(e.target.value)}
-                  className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100"
-                />
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Domain *</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="e.g. apexdynamics.io"
+                    value={orgDomain}
+                    onChange={(e) => setOrgDomain(e.target.value)}
+                    className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100"
+                  />
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-3">
@@ -4314,22 +4675,92 @@ sudo nginx -t && sudo systemctl reload nginx`}
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Subscription Plan</label>
                   <select
                     value={orgPlan}
-                    onChange={(e) => setOrgPlan(e.target.value as any)}
+                    onChange={(e) => {
+                      const nextPlan = e.target.value as 'starter' | 'professional' | 'enterprise';
+                      setOrgPlan(nextPlan);
+                      setOrgQuotaMb(nextPlan === 'enterprise' ? 25600 : nextPlan === 'professional' ? 10240 : 5120);
+                    }}
                     className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-800 dark:text-slate-200"
                   >
-                    <option value="starter">Starter</option>
-                    <option value="professional">Professional</option>
-                    <option value="enterprise">Enterprise</option>
+                    <option value="starter">Starter (5 GB default)</option>
+                    <option value="professional">Professional (10 GB default)</option>
+                    <option value="enterprise">Enterprise (25 GB default)</option>
                   </select>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Initial Storage (MB)</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Initial Status</label>
+                  <select
+                    value={orgStatus}
+                    onChange={(e) => setOrgStatus(e.target.value as 'active' | 'suspended')}
+                    className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-800 dark:text-slate-200"
+                  >
+                    <option value="active">Active</option>
+                    <option value="suspended">Deactivated (Suspended)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">Storage Quota (MB) *</label>
+                  <span className="text-[11px] font-mono font-semibold text-violet-600 dark:text-violet-400">
+                    {formatStorageSize(orgQuotaMb)}
+                  </span>
+                </div>
+                <input
+                  type="number"
+                  min={100}
+                  max={10485760}
+                  step={256}
+                  required
+                  value={orgQuotaMb}
+                  onChange={(e) => setOrgQuotaMb(Number(e.target.value))}
+                  className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100 font-mono"
+                />
+                <div className="flex flex-wrap gap-1.5 mt-1.5">
+                  {[
+                    { label: '5 GB', mb: 5120 },
+                    { label: '10 GB', mb: 10240 },
+                    { label: '25 GB', mb: 25600 },
+                    { label: '50 GB', mb: 51200 },
+                    { label: '100 GB', mb: 102400 },
+                  ].map((preset) => (
+                    <button
+                      key={preset.mb}
+                      type="button"
+                      onClick={() => setOrgQuotaMb(preset.mb)}
+                      className={`px-2 py-0.5 rounded text-[10px] font-mono font-semibold border cursor-pointer transition-colors ${
+                        orgQuotaMb === preset.mb
+                          ? 'bg-violet-600 text-white border-violet-600'
+                          : 'bg-slate-100 dark:bg-white/5 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-white/10 hover:border-violet-400'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Support Email (Optional)</label>
                   <input
-                    type="number"
-                    value={orgStorageMb}
-                    onChange={(e) => setOrgStorageMb(Number(e.target.value))}
+                    type="email"
+                    placeholder="help@apexdynamics.io"
+                    value={orgSupportEmail}
+                    onChange={(e) => setOrgSupportEmail(e.target.value)}
                     className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Pre-Shared Key (Optional)</label>
+                  <input
+                    type="text"
+                    placeholder="Custom registration PSK"
+                    value={orgPsk}
+                    onChange={(e) => setOrgPsk(e.target.value)}
+                    className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100 font-mono"
                   />
                 </div>
               </div>
@@ -4338,7 +4769,7 @@ sudo nginx -t && sudo systemctl reload nginx`}
                 <button
                   type="button"
                   onClick={() => setShowOrgModal(false)}
-                  className="px-3 py-1.5 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                  className="px-3 py-1.5 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -4347,6 +4778,299 @@ sudo nginx -t && sudo systemctl reload nginx`}
                   className="px-4 py-1.5 text-xs font-semibold text-white bg-violet-600 hover:bg-violet-500 rounded-lg shadow-sm cursor-pointer"
                 >
                   Provision Organization
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Modify Organization */}
+      {orgToEdit && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
+          <div className="glass-modal max-w-xl w-full p-6 rounded-2xl border border-slate-200 dark:border-white/15 space-y-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Edit2 className="w-4 h-4 text-violet-600 dark:text-violet-400" />
+                Modify Organization — {orgToEdit.name}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setOrgToEdit(null)}
+                className="p-1 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleUpdateOrgSubmit} className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Organization Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={editOrgName}
+                    onChange={(e) => setEditOrgName(e.target.value)}
+                    className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Domain *</label>
+                  <input
+                    type="text"
+                    required
+                    value={editOrgDomain}
+                    onChange={(e) => setEditOrgDomain(e.target.value)}
+                    className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Tier Plan</label>
+                  <select
+                    value={editOrgPlan}
+                    onChange={(e) => setEditOrgPlan(e.target.value as 'starter' | 'professional' | 'enterprise')}
+                    className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-800 dark:text-slate-200"
+                  >
+                    <option value="starter">Starter</option>
+                    <option value="professional">Professional</option>
+                    <option value="enterprise">Enterprise</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Account Status</label>
+                  <select
+                    value={editOrgStatus}
+                    onChange={(e) => setEditOrgStatus(e.target.value as 'active' | 'suspended')}
+                    className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-800 dark:text-slate-200"
+                  >
+                    <option value="active">Active</option>
+                    <option value="suspended">Deactivated (Suspended)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">Storage Quota (MB)</label>
+                    <span className="text-[10px] font-mono font-semibold text-violet-600 dark:text-violet-400">
+                      {formatStorageSize(editOrgQuotaMb)}
+                    </span>
+                  </div>
+                  <input
+                    type="number"
+                    min={100}
+                    max={10485760}
+                    step={256}
+                    required
+                    value={editOrgQuotaMb}
+                    onChange={(e) => setEditOrgQuotaMb(Number(e.target.value))}
+                    className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100 font-mono"
+                  />
+                  <div className="flex flex-wrap gap-1 mt-1.5">
+                    {[
+                      { label: '+1 GB', delta: 1024 },
+                      { label: '+5 GB', delta: 5120 },
+                      { label: '+10 GB', delta: 10240 },
+                    ].map((inc) => (
+                      <button
+                        key={inc.delta}
+                        type="button"
+                        onClick={() => setEditOrgQuotaMb((q) => Math.min(10485760, (Number(q) || 0) + inc.delta))}
+                        className="px-2 py-0.5 rounded text-[10px] font-mono font-semibold bg-cyan-50 dark:bg-cyan-950/50 text-cyan-700 dark:text-cyan-300 border border-cyan-200 dark:border-cyan-800/50 hover:bg-cyan-100 cursor-pointer"
+                      >
+                        {inc.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Current Storage Used (MB)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editOrgUsedMb}
+                    onChange={(e) => setEditOrgUsedMb(Number(e.target.value))}
+                    className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Support Email</label>
+                  <input
+                    type="email"
+                    value={editOrgSupportEmail}
+                    onChange={(e) => setEditOrgSupportEmail(e.target.value)}
+                    className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Registration Pre-Shared Key</label>
+                  <input
+                    type="text"
+                    placeholder="Leave blank to clear"
+                    value={editOrgPsk}
+                    onChange={(e) => setEditOrgPsk(e.target.value)}
+                    className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100 font-mono"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Admin Notes (Optional)</label>
+                <textarea
+                  rows={2}
+                  placeholder="Contract notes, billing tier details, or SLA remarks..."
+                  value={editOrgNotes}
+                  onChange={(e) => setEditOrgNotes(e.target.value)}
+                  className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200 dark:border-white/10">
+                <button
+                  type="button"
+                  onClick={() => setOrgToEdit(null)}
+                  className="px-3 py-1.5 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={orgBusyId === orgToEdit.id}
+                  className="px-4 py-1.5 text-xs font-semibold text-white bg-violet-600 hover:bg-violet-500 rounded-lg shadow-sm cursor-pointer disabled:opacity-50"
+                >
+                  {orgBusyId === orgToEdit.id ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Increase / Manage Storage Quota */}
+      {orgForQuota && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
+          <div className="glass-modal max-w-md w-full p-6 rounded-2xl border border-cyan-500/30 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <HardDrive className="w-5 h-5 text-cyan-600 dark:text-cyan-400" />
+                Manage Storage Quota
+              </h3>
+              <button
+                type="button"
+                onClick={() => setOrgForQuota(null)}
+                className="p-1 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-100 dark:bg-slate-900/70 border border-slate-200 dark:border-white/10 space-y-1.5">
+              <div className="text-xs font-bold text-slate-900 dark:text-white">{orgForQuota.name}</div>
+              <div className="flex items-center justify-between text-[11px] font-mono text-slate-600 dark:text-slate-400">
+                <span>Used: {formatStorageSize(orgForQuota.storageUsedMb || 0)}</span>
+                <span>Current Quota: {formatStorageSize(getOrgQuotaMb(orgForQuota))}</span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-cyan-500 transition-all"
+                  style={{
+                    width: `${Math.min(100, Math.round(((orgForQuota.storageUsedMb || 0) / Math.max(1, quotaTargetMb)) * 100))}%`,
+                  }}
+                />
+              </div>
+            </div>
+
+            <form onSubmit={handleSaveQuotaSubmit} className="space-y-3">
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">New Storage Quota (MB)</label>
+                  <span className="text-xs font-mono font-bold text-cyan-700 dark:text-cyan-300">
+                    {formatStorageSize(quotaTargetMb)}
+                  </span>
+                </div>
+                <input
+                  type="number"
+                  min={100}
+                  max={10485760}
+                  step={256}
+                  required
+                  value={quotaTargetMb}
+                  onChange={(e) => setQuotaTargetMb(Number(e.target.value))}
+                  className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100 font-mono"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">Quick Increase</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { label: '+1 GB', delta: 1024 },
+                    { label: '+5 GB', delta: 5120 },
+                    { label: '+10 GB', delta: 10240 },
+                    { label: '+25 GB', delta: 25600 },
+                    { label: '+50 GB', delta: 51200 },
+                  ].map((inc) => (
+                    <button
+                      key={inc.delta}
+                      type="button"
+                      onClick={() => setQuotaTargetMb((prev) => Math.min(10485760, (Number(prev) || 0) + inc.delta))}
+                      className="px-2.5 py-1 rounded-md text-[11px] font-mono font-semibold bg-cyan-50 dark:bg-cyan-950/50 text-cyan-800 dark:text-cyan-300 border border-cyan-200 dark:border-cyan-800/50 hover:bg-cyan-100 dark:hover:bg-cyan-900/60 cursor-pointer"
+                    >
+                      {inc.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">Set Tier Preset</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { label: '5 GB', mb: 5120 },
+                    { label: '10 GB', mb: 10240 },
+                    { label: '25 GB', mb: 25600 },
+                    { label: '50 GB', mb: 51200 },
+                    { label: '100 GB', mb: 102400 },
+                  ].map((preset) => (
+                    <button
+                      key={preset.mb}
+                      type="button"
+                      onClick={() => setQuotaTargetMb(preset.mb)}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-mono font-semibold border cursor-pointer ${
+                        quotaTargetMb === preset.mb
+                          ? 'bg-violet-600 text-white border-violet-600'
+                          : 'bg-slate-100 dark:bg-white/5 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-white/10 hover:border-violet-400'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200 dark:border-white/10">
+                <button
+                  type="button"
+                  onClick={() => setOrgForQuota(null)}
+                  className="px-3 py-1.5 text-xs text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={orgBusyId === orgForQuota.id}
+                  className="px-4 py-1.5 text-xs font-semibold text-white bg-cyan-600 hover:bg-cyan-500 rounded-lg shadow-sm cursor-pointer disabled:opacity-50"
+                >
+                  {orgBusyId === orgForQuota.id ? 'Updating...' : 'Apply Storage Quota'}
                 </button>
               </div>
             </form>

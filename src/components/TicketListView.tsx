@@ -36,7 +36,7 @@ import {
   Minimize2,
   MapPin,
 } from 'lucide-react';
-import { Ticket, User as UserType, UserRole, Organization, CustomFieldDefinition, Asset } from '../types';
+import { Ticket, User as UserType, UserRole, Organization, CustomFieldDefinition, Asset, UNSPECIFIED_ORG_ID, UNSPECIFIED_ORG_NAME } from '../types';
 import { SlaCountdownBadge } from './SlaCountdownBadge';
 import { generateTicketPdf } from '../utils/ticketPdfGenerator';
 
@@ -669,10 +669,14 @@ export const TicketListView: React.FC<TicketListViewProps> = ({
   };
 
   const handlePrintSingleTicket = (ticket: Ticket) => {
+    const isUnspecified = !ticket.organizationId || ticket.organizationId === UNSPECIFIED_ORG_ID;
+    const resolvedOrgName = isUnspecified
+      ? UNSPECIFIED_ORG_NAME
+      : ticket.organizationName || organizations?.find((o) => o.id === ticket.organizationId)?.name || UNSPECIFIED_ORG_NAME;
     generateTicketPdf({
       ticket,
       users,
-      organizationName: organizations?.find((o) => o.id === ticket.organizationId)?.name || 'Lakhan Tech IT Helpdesk',
+      organizationName: resolvedOrgName,
       triggerBrowserPrint: true,
     });
   };
@@ -1508,16 +1512,33 @@ export const TicketListView: React.FC<TicketListViewProps> = ({
                         </td>
                       )}
 
-                      {selectedColumns.includes('organization') && (
-                        <td className="py-3 px-3" onClick={() => onSelectTicket(t.id)}>
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold bg-cyan-100/70 dark:bg-cyan-950/60 text-cyan-900 dark:text-cyan-200 border border-cyan-300 dark:border-cyan-800/50">
-                            <Building2 className="w-3 h-3 text-cyan-600 dark:text-cyan-400 shrink-0" />
-                            <span className="truncate max-w-[130px]">
-                              {t.organizationName || organizations?.find(o => o.id === t.organizationId)?.name || 'Lakhan Tech HQ'}
+                      {selectedColumns.includes('organization') && (() => {
+                        const isUnspecified = !t.organizationId || t.organizationId === UNSPECIFIED_ORG_ID;
+                        const resolvedOrgName = isUnspecified
+                          ? UNSPECIFIED_ORG_NAME
+                          : t.organizationName || organizations?.find(o => o.id === t.organizationId)?.name || UNSPECIFIED_ORG_NAME;
+                        const isUnspecifiedLabel = resolvedOrgName === UNSPECIFIED_ORG_NAME;
+                        return (
+                          <td className="py-3 px-3" onClick={() => onSelectTicket(t.id)}>
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold border ${
+                                isUnspecifiedLabel
+                                  ? 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                                  : 'bg-cyan-100/70 dark:bg-cyan-950/60 text-cyan-900 dark:text-cyan-200 border-cyan-300 dark:border-cyan-800/50'
+                              }`}
+                            >
+                              <Building2
+                                className={`w-3 h-3 shrink-0 ${
+                                  isUnspecifiedLabel
+                                    ? 'text-slate-400 dark:text-slate-500'
+                                    : 'text-cyan-600 dark:text-cyan-400'
+                                }`}
+                              />
+                              <span className="truncate max-w-[130px]">{resolvedOrgName}</span>
                             </span>
-                          </span>
-                        </td>
-                      )}
+                          </td>
+                        );
+                      })()}
 
                       {selectedColumns.includes('priority') && (
                         <td className="py-3 px-3" onClick={() => onSelectTicket(t.id)}>

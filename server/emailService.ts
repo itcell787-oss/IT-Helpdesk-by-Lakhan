@@ -4,7 +4,7 @@ import tls from 'tls';
 import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
 import { db } from './db';
-import { Ticket, TicketComment, DefaultEmailGatewayConfig, User } from '../src/types';
+import { Ticket, TicketComment, DefaultEmailGatewayConfig, User, UNSPECIFIED_ORG_ID, UNSPECIFIED_ORG_NAME } from '../src/types';
 import { calculateSlaDeadlines } from './slaEngine';
 import { runAutomations } from './automationEngine';
 import {
@@ -61,6 +61,7 @@ export interface InboundEmailPayload {
   references?: string | string[];
   uid?: string | number;
   managerEmail?: string;
+  organizationId?: string;
   attachments?: EmailAttachmentPayload[];
 }
 
@@ -1799,13 +1800,21 @@ class EmailGatewayService {
 
     // 4. Otherwise create a brand new ticket from inbound email
     const orgs = db.get('organizations') || [];
-    const org = orgs[0] || { id: 'org-lakhan-tech', name: 'Lakhan Global Technologies' };
-    const systemSettings = (org.systemSettings || {}) as Record<string, any>;
+    const primaryOrg = orgs[0];
+    const systemSettings = (primaryOrg?.systemSettings || {}) as Record<string, any>;
     const isEmailTicketEnabled = config?.enableInboundTicketGeneration !== false && systemSettings.enableInboundTicketGeneration !== false;
 
     if (!isEmailTicketEnabled) {
       throw new Error('Inbound email-to-ticket generation has been disabled by Super Administrator.');
     }
+
+    // Inbound email tickets default to "Unspecified" organization unless an explicit active organizationId is supplied
+    const explicitOrg =
+      payload.organizationId && payload.organizationId !== UNSPECIFIED_ORG_ID
+        ? orgs.find((o) => o.id === payload.organizationId && o.status !== 'suspended')
+        : undefined;
+    const resolvedOrgId = explicitOrg ? explicitOrg.id : UNSPECIFIED_ORG_ID;
+    const resolvedOrgName = explicitOrg ? explicitOrg.name : UNSPECIFIED_ORG_NAME;
 
     const ticketId = db.generateTicketId();
     const slaPolicies = db.get('slaPolicies') || [];
@@ -1837,7 +1846,7 @@ class EmailGatewayService {
         email: cleanFrom,
         name: fromName || cleanFrom.split('@')[0].replace(/[._]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
         role: 'requester',
-        organizationId: org.id,
+        organizationId: resolvedOrgId,
         status: 'active',
         createdAt: now.toISOString(),
       };
@@ -1858,7 +1867,8 @@ class EmailGatewayService {
       requesterId: matchedUser.id,
       requesterName: matchedUser.name,
       requesterEmail: cleanFrom,
-      organizationId: org.id,
+      organizationId: resolvedOrgId,
+      organizationName: resolvedOrgName,
       assignedTechnicianId: assignedTechId,
       assignedTechnicianName: assignedTechName,
       assignedTeamId,

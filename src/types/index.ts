@@ -87,6 +87,9 @@ export interface User {
   createdAt: string;
 }
 
+export const UNSPECIFIED_ORG_ID = 'org-unspecified';
+export const UNSPECIFIED_ORG_NAME = 'Unspecified';
+
 export interface Organization {
   id: string;
   name: string;
@@ -111,6 +114,8 @@ export interface Organization {
   systemSettings?: SystemSettings;
   preSharedKey?: string;
   storageUsedMb: number;
+  storageQuotaMb?: number;
+  notes?: string;
   ticketCount: number;
   createdAt: string;
 }

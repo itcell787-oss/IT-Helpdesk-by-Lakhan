@@ -35,6 +35,7 @@ import {
   Minimize2,
   Edit2,
   Save,
+  Building2,
 } from 'lucide-react';
 import {
   Ticket,
@@ -43,9 +44,12 @@ import {
   WorkLog,
   AuditLog,
   User as UserType,
+  Organization,
   CustomFieldDefinition,
   Asset,
   formatUserBadge,
+  UNSPECIFIED_ORG_ID,
+  UNSPECIFIED_ORG_NAME,
 } from '../types';
 import { SlaCountdownBadge } from './SlaCountdownBadge';
 import { generateTicketPdf } from '../utils/ticketPdfGenerator';
@@ -57,6 +61,7 @@ interface TicketDetailViewProps {
   workLogs: WorkLog[];
   auditLogs: AuditLog[];
   users: UserType[];
+  organizations?: Organization[];
   customFields?: CustomFieldDefinition[];
   assets?: Asset[];
   systemSettings?: any;
@@ -79,6 +84,7 @@ export const TicketDetailView: React.FC<TicketDetailViewProps> = ({
   tasks,
   workLogs,
   users,
+  organizations = [],
   customFields = [],
   assets = [],
   systemSettings,
@@ -175,6 +181,11 @@ export const TicketDetailView: React.FC<TicketDetailViewProps> = ({
     }
   };
 
+  const resolvedTicketOrgName =
+    !ticket.organizationId || ticket.organizationId === UNSPECIFIED_ORG_ID
+      ? UNSPECIFIED_ORG_NAME
+      : ticket.organizationName || organizations.find((o) => o.id === ticket.organizationId)?.name || UNSPECIFIED_ORG_NAME;
+
   const handlePrintTicket = () => {
     setIsPrinting(true);
     try {
@@ -184,7 +195,7 @@ export const TicketDetailView: React.FC<TicketDetailViewProps> = ({
         tasks,
         workLogs,
         users,
-        organizationName: 'Lakhan Tech IT Helpdesk',
+        organizationName: resolvedTicketOrgName,
         triggerBrowserPrint: true,
       });
 
@@ -1524,6 +1535,39 @@ export const TicketDetailView: React.FC<TicketDetailViewProps> = ({
                 </div>
               </div>
             )}
+
+            {/* Organization */}
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1 flex items-center gap-1">
+                <Building2 className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+                <span>Organization</span>
+              </label>
+              {isManager || isRequester ? (
+                <div className="px-3 py-1.5 text-xs font-bold rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-white/10 text-slate-800 dark:text-slate-200">
+                  {resolvedTicketOrgName}
+                </div>
+              ) : (
+                <select
+                  value={ticket.organizationId || UNSPECIFIED_ORG_ID}
+                  onChange={(e) => {
+                    const nextOrgId = e.target.value;
+                    const matched = organizations.find((o) => o.id === nextOrgId);
+                    onUpdateTicket(ticket.id, {
+                      organizationId: nextOrgId,
+                      organizationName: nextOrgId === UNSPECIFIED_ORG_ID ? UNSPECIFIED_ORG_NAME : matched?.name || UNSPECIFIED_ORG_NAME,
+                    });
+                  }}
+                  className="w-full px-2.5 py-1.5 text-xs font-semibold neu-select bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500 cursor-pointer"
+                >
+                  <option value={UNSPECIFIED_ORG_ID}>{UNSPECIFIED_ORG_NAME}</option>
+                  {organizations.map((org) => (
+                    <option key={org.id} value={org.id}>
+                      {org.name} ({org.domain}){org.status === 'suspended' ? ' [Deactivated]' : ''}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
 
             {/* Priority */}
             <div>

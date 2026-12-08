@@ -316,6 +316,15 @@ class DatabaseEngine {
                 'AV & Conference Rooms'
               ];
             }
+            if (typeof org.storageQuotaMb !== 'number' || !Number.isFinite(org.storageQuotaMb) || org.storageQuotaMb < 100) {
+              org.storageQuotaMb = org.plan === 'enterprise' ? 25600 : org.plan === 'professional' ? 10240 : 5120;
+            }
+            if (typeof org.storageUsedMb !== 'number' || !Number.isFinite(org.storageUsedMb) || org.storageUsedMb < 0) {
+              org.storageUsedMb = 0;
+            }
+            if (org.status !== 'active' && org.status !== 'suspended') {
+              org.status = 'active';
+            }
             return org;
           });
         }

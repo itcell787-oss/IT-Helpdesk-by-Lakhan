@@ -1468,6 +1468,183 @@ async function runTestSuite() {
 
   await testManagerRegistrationAndEmailApprovals();
 
+  // =========================================================
+  // TEST 19: Organization Lifecycle (Create, Modify, Activate/Deactivate, Quota, Delete) & Inbound Email Unspecified Org
+  // =========================================================
+  const testOrganizationsLifecycleAndEmailUnspecifiedOrg = async () => {
+    console.log('\n--- 19. Organization Lifecycle & Inbound Email Unspecified Org Tests ---');
+    const expressApp = express();
+    expressApp.use(express.json());
+    expressApp.use('/api', apiRouter);
+
+    const server = await new Promise<import('http').Server>((resolve) => {
+      const s = expressApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 3000;
+      const baseUrl = `http://127.0.0.1:${port}`;
+
+      const superadmin = (db.get('users') || []).find((u) => u.role === 'superadmin');
+      const tech = (db.get('users') || []).find((u) => u.role === 'technician');
+      assert('Superadmin account exists for org lifecycle tests', Boolean(superadmin));
+      if (!superadmin) return;
+
+      // 1. Unauthenticated & non-superadmin requests cannot create organizations
+      const unauthCreateRes = await fetch(`${baseUrl}/api/organizations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Sneaky Org', domain: 'sneaky.example' }),
+      });
+      assert('Unauthenticated POST /api/organizations is rejected with 403', unauthCreateRes.status === 403);
+
+      if (tech) {
+        const techCreateRes = await fetch(`${baseUrl}/api/organizations`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-user-id': tech.id },
+          body: JSON.stringify({ name: 'Tech Org', domain: 'techorg.example' }),
+        });
+        assert('Technician cannot create organization (403)', techCreateRes.status === 403);
+      }
+
+      // 2. Superadmin creates a new organization with custom storageQuotaMb
+      const createOrgRes = await fetch(`${baseUrl}/api/organizations`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          name: 'Apex Dynamics Test',
+          domain: 'apexdynamics-test.io',
+          plan: 'professional',
+          storageQuotaMb: 10240,
+          preSharedKey: 'Apex@2026',
+        }),
+      });
+      const createdOrg = (await createOrgRes.json()) as any;
+      assert(
+        'Superadmin creates organization with explicit storageQuotaMb and active status',
+        createOrgRes.status === 201 &&
+          createdOrg.name === 'Apex Dynamics Test' &&
+          createdOrg.storageQuotaMb === 10240 &&
+          createdOrg.storageUsedMb === 0 &&
+          createdOrg.status === 'active'
+      );
+
+      // 3. Superadmin modifies organization name, plan, and increases storage quota
+      const modifyOrgRes = await fetch(`${baseUrl}/api/organizations/${createdOrg.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          name: 'Apex Dynamics Global',
+          plan: 'enterprise',
+          increaseStorageQuotaMb: 5120,
+          notes: 'Upgraded to Enterprise tier',
+        }),
+      });
+      const modifiedOrg = (await modifyOrgRes.json()) as any;
+      assert(
+        'Superadmin can modify organization and increase storage quota (+5 GB -> 15360 MB)',
+        modifyOrgRes.status === 200 &&
+          modifiedOrg.name === 'Apex Dynamics Global' &&
+          modifiedOrg.plan === 'enterprise' &&
+          modifiedOrg.storageQuotaMb === 15360 &&
+          modifiedOrg.notes === 'Upgraded to Enterprise tier'
+      );
+
+      // 4. Superadmin deactivates (suspends) organization -> blocks new registration for that org
+      const deactivateRes = await fetch(`${baseUrl}/api/organizations/${createdOrg.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({ status: 'suspended' }),
+      });
+      const deactivatedOrg = (await deactivateRes.json()) as any;
+      assert(
+        'Superadmin can deactivate (suspend) an organization',
+        deactivateRes.status === 200 && deactivatedOrg.status === 'suspended'
+      );
+
+      const blockedRegRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Blocked User',
+          email: `blocked.${Date.now()}@apexdynamics-test.io`,
+          employeeCode: 'APX100',
+          organizationId: createdOrg.id,
+          managerId: 'NA',
+          preSharedKey: 'Apex@2026',
+        }),
+      });
+      assert('Deactivated organization blocks new employee self-registration (403)', blockedRegRes.status === 403);
+
+      // 5. Superadmin reactivates organization
+      const reactivateRes = await fetch(`${baseUrl}/api/organizations/${createdOrg.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({ status: 'active' }),
+      });
+      const reactivatedOrg = (await reactivateRes.json()) as any;
+      assert(
+        'Superadmin can reactivate a deactivated organization',
+        reactivateRes.status === 200 && reactivatedOrg.status === 'active'
+      );
+
+      // 6. Inbound email ticket defaults to Unspecified organization (NOT lakhanglobal.com)
+      const inboundRes = await fetch(`${baseUrl}/api/email/inbound`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          from: `external.caller.${Date.now()}@gmail.com`,
+          subject: 'Cannot connect to office Wi-Fi via email intake',
+          body: 'Hello IT team, please assist with my Wi-Fi connection.',
+          messageId: `<unspec-org-${Date.now()}@gmail.com>`,
+        }),
+      });
+      const inboundJson = (await inboundRes.json()) as any;
+      assert(
+        'Inbound email ticket defaults to Unspecified organization instead of lakhanglobal.com',
+        inboundRes.status === 201 &&
+          inboundJson.mode === 'created' &&
+          inboundJson.ticket?.organizationId === 'org-unspecified' &&
+          inboundJson.ticket?.organizationName === 'Unspecified'
+      );
+
+      // 7. Staff can classify an Unspecified ticket to a specific organization, and deleting that org resets ticket to Unspecified
+      const classifyRes = await fetch(`${baseUrl}/api/tickets/${inboundJson.ticket.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({ organizationId: createdOrg.id }),
+      });
+      const classifiedTicket = (await classifyRes.json()) as any;
+      assert(
+        'IT staff can assign an Unspecified email ticket to a specific organization',
+        classifyRes.status === 200 &&
+          classifiedTicket.organizationId === createdOrg.id &&
+          classifiedTicket.organizationName === 'Apex Dynamics Global'
+      );
+
+      // 8. Superadmin deletes the test organization -> linked ticket becomes Unspecified (never falls back to Lakhan Tech)
+      const deleteOrgRes = await fetch(`${baseUrl}/api/organizations/${createdOrg.id}`, {
+        method: 'DELETE',
+        headers: { 'x-user-id': superadmin.id },
+      });
+      const deleteOrgJson = (await deleteOrgRes.json()) as any;
+      const ticketAfterDelete = (db.get('tickets') || []).find((t) => t.id === inboundJson.ticket.id);
+      assert(
+        'Superadmin deletes organization and orphaned tickets cleanly reset to Unspecified',
+        deleteOrgRes.status === 200 &&
+          deleteOrgJson.success === true &&
+          deleteOrgJson.reassignedTickets >= 1 &&
+          ticketAfterDelete?.organizationId === 'org-unspecified' &&
+          ticketAfterDelete?.organizationName === 'Unspecified'
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  };
+
+  await testOrganizationsLifecycleAndEmailUnspecifiedOrg();
+
   try {
     fs.copyFileSync('data/database.seed.json', 'data/database.json');
     if (fs.existsSync('data/database.json.bak')) {

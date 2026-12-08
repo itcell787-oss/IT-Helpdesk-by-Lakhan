@@ -2864,11 +2864,13 @@ export const PortalView: React.FC<PortalViewProps> = ({
                 onChange={(e) => setRegOrgId(e.target.value)}
                 className="w-full px-3 py-2 text-xs neu-input rounded-xl text-slate-900 dark:text-slate-100 font-bold"
               >
-                {allOrganizations.map((o) => (
-                  <option key={o.id} value={o.id}>
-                    {o.name} ({o.domain || o.id})
-                  </option>
-                ))}
+                {allOrganizations
+                  .filter((o) => o.status !== 'suspended')
+                  .map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.name} ({o.domain || o.id})
+                    </option>
+                  ))}
               </select>
               <span className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 block">
                 Tickets you submit will automatically be associated with this organization.

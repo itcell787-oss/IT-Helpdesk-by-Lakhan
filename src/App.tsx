@@ -782,21 +782,30 @@ export default function App() {
       loadData();
       return created;
     } catch (err: any) {
-      alert(err.message || 'Failed creating organization');
+      showToast(`Error: ${err.message || 'Failed creating organization'}`);
+      throw err;
     }
   };
 
   const handleUpdateOrganization = async (id: string, data: Partial<Organization>) => {
     try {
-      await api.updateOrganization(id, data);
-      setOrganizations((prev) => prev.map((o) => (o.id === id ? { ...o, ...data } : o)));
+      const updated = await api.updateOrganization(id, data);
+      setOrganizations((prev) => prev.map((o) => (o.id === id ? { ...o, ...updated } : o)));
       if (organization && organization.id === id) {
-        setOrganization({ ...organization, ...data });
+        setOrganization((prev) => (prev ? { ...prev, ...updated } : prev));
       }
-      showToast('Organization settings updated!');
+      showToast(
+        data.status
+          ? `Organization "${updated.name}" ${data.status === 'active' ? 'activated' : 'deactivated'}!`
+          : data.storageQuotaMb !== undefined
+          ? `Storage quota updated for "${updated.name}"!`
+          : `Organization "${updated.name}" updated!`
+      );
       loadData();
+      return updated;
     } catch (err: any) {
-      alert(err.message || 'Failed updating organization');
+      showToast(`Error: ${err.message || 'Failed updating organization'}`);
+      throw err;
     }
   };
 
@@ -807,7 +816,8 @@ export default function App() {
       showToast('Organization deleted permanently.');
       loadData();
     } catch (err: any) {
-      alert(err.message || 'Failed deleting organization');
+      showToast(`Error: ${err.message || 'Failed deleting organization'}`);
+      throw err;
     }
   };
 
@@ -1573,6 +1583,7 @@ export default function App() {
                 assets={assets}
                 systemSettings={systemSettings || organization?.systemSettings}
                 currentUser={currentUser}
+                organizations={organizations}
                 isMaximized={workspaceMaximized}
                 onToggleMaximize={isStaffLoggedIn ? () => setIsTicketWorkspaceMaximized((v) => !v) : undefined}
                 onBack={() => {
@@ -1726,10 +1737,7 @@ export default function App() {
                 onBulkDeleteAssets={handleBulkDeleteAssets}
                 onBulkCreateAssets={handleBulkCreateAssets}
                 onUpdateOrganization={(id, payload) => {
-                  api.updateOrganization(id, payload);
-                  setOrganization({ ...organization, ...payload });
-                  setOrganizations(prev => prev.map(o => o.id === id ? { ...o, ...payload } : o));
-                  showToast('Organization settings updated!');
+                  handleUpdateOrganization(id, payload).catch(() => {});
                 }}
                 onCreateCustomField={handleCreateCustomField}
                 onUpdateCustomField={handleUpdateCustomField}

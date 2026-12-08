@@ -31,6 +31,8 @@ import {
   OtpVerificationRecord,
   CustomFieldDefinition,
   Organization,
+  UNSPECIFIED_ORG_ID,
+  UNSPECIFIED_ORG_NAME,
   Asset,
   AutomationRule,
   Team,
@@ -480,6 +482,14 @@ apiRouter.post('/auth/login', (req: Request, res: Response) => {
     }
   }
 
+  const organizations = db.get('organizations');
+  const userOrg = organizations.find(o => o.id === user.organizationId);
+  if (user.role !== 'superadmin' && userOrg && userOrg.status === 'suspended') {
+    return res.status(403).json({
+      error: `Your organization "${userOrg.name}" is currently deactivated. Please contact your Super Administrator.`,
+    });
+  }
+
   // Flag first-time host superadmin if still using initial default password
   if (user.role === 'superadmin' && (user.password === 'L@khan@123' || user.mustChangePassword)) {
     user.mustChangePassword = true;
@@ -498,8 +508,7 @@ apiRouter.post('/auth/login', (req: Request, res: Response) => {
 
   logAudit(user, 'auth.login', 'auth', user.id, `User ${user.name} logged in via ${portalType || 'web'} portal (Session: ${sessionToken.slice(0, 10)}...)`);
 
-  const organizations = db.get('organizations');
-  const org = organizations.find(o => o.id === user.organizationId) || organizations[0];
+  const org = userOrg || organizations[0];
 
   res.json({
     user,
@@ -1005,7 +1014,12 @@ apiRouter.post('/auth/register', (req: Request, res: Response) => {
   }
 
   const organizations = db.get('organizations');
-  const targetOrg = organizations.find(o => o.id === organizationId) || organizations[0];
+  const targetOrg = organizations.find(o => o.id === organizationId) || organizations.find(o => o.status !== 'suspended') || organizations[0];
+  if (targetOrg && targetOrg.status === 'suspended') {
+    return res.status(403).json({
+      error: `Organization "${targetOrg.name}" is currently deactivated and cannot accept new registrations.`,
+    });
+  }
   const orgPsk = targetOrg?.preSharedKey || targetOrg?.systemSettings?.preSharedKey || organizations[0]?.systemSettings?.preSharedKey || 'Helpdesk@2026';
   const hasValidPsk = Boolean(preSharedKey && preSharedKey.trim() && orgPsk && preSharedKey.trim() === orgPsk.trim());
 
@@ -1084,79 +1098,309 @@ apiRouter.post('/auth/register', (req: Request, res: Response) => {
 // Organizations, Departments, Teams, Locations
 // -------------------------------------------------------------
 apiRouter.get('/organizations', (req: Request, res: Response) => {
-  res.json(db.get('organizations'));
+  const organizations = db.get('organizations') || [];
+  const tickets = db.get('tickets') || [];
+  const enriched = organizations.map((org) => {
+    const liveTicketCount = tickets.filter((t) => t.organizationId === org.id).length;
+    const defaultQuota = org.plan === 'enterprise' ? 25600 : org.plan === 'professional' ? 10240 : 5120;
+    return {
+      ...org,
+      status: org.status === 'suspended' ? 'suspended' : 'active',
+      storageUsedMb: typeof org.storageUsedMb === 'number' && Number.isFinite(org.storageUsedMb) ? org.storageUsedMb : 0,
+      storageQuotaMb: typeof org.storageQuotaMb === 'number' && Number.isFinite(org.storageQuotaMb) && org.storageQuotaMb >= 100 ? org.storageQuotaMb : defaultQuota,
+      ticketCount: liveTicketCount,
+    };
+  });
+  res.json(enriched);
 });
 
 apiRouter.post('/organizations', (req: Request, res: Response) => {
-  const organizations = db.get('organizations');
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const actor = users.find(u => u.id === currentUserId) || users[0];
+  const organizations = db.get('organizations') || [];
+  const actor = getOptionalActor(req);
 
-  if (actor.role !== 'superadmin') {
+  if (!actor || actor.role !== 'superadmin') {
     return res.status(403).json({ error: 'Only Super Admin can provision new organizations.' });
   }
 
-  const { name, domain, plan, storageUsedMb } = req.body;
-  if (!name || !domain) {
+  const { name, domain, plan, status, storageQuotaMb, storageUsedMb, preSharedKey, supportEmail, notes } = req.body || {};
+  const trimmedName = typeof name === 'string' ? name.trim() : '';
+  const normalizedDomain = typeof domain === 'string' ? domain.trim().toLowerCase() : '';
+
+  if (!trimmedName || !normalizedDomain) {
     return res.status(400).json({ error: 'Organization name and domain are required.' });
   }
 
+  if (organizations.some((o) => o.domain.trim().toLowerCase() === normalizedDomain)) {
+    return res.status(400).json({ error: `An organization with domain "${normalizedDomain}" already exists.` });
+  }
+
+  const validPlans = ['starter', 'professional', 'enterprise'] as const;
+  const normalizedPlan: 'starter' | 'professional' | 'enterprise' = validPlans.includes(plan) ? plan : 'professional';
+  const normalizedStatus: 'active' | 'suspended' = status === 'suspended' ? 'suspended' : 'active';
+
+  const defaultQuotaForPlan = normalizedPlan === 'enterprise' ? 25600 : normalizedPlan === 'professional' ? 10240 : 5120;
+  const parsedQuota = storageQuotaMb !== undefined ? Number(storageQuotaMb) : defaultQuotaForPlan;
+  if (!Number.isFinite(parsedQuota) || parsedQuota < 100 || parsedQuota > 10485760) {
+    return res.status(400).json({ error: 'Storage quota must be between 100 MB and 10,485,760 MB (10 TB).' });
+  }
+
+  const parsedUsed = storageUsedMb !== undefined ? Number(storageUsedMb) : 0;
+  if (!Number.isFinite(parsedUsed) || parsedUsed < 0) {
+    return res.status(400).json({ error: 'Storage used must be a non-negative number.' });
+  }
+
+  const normalizedPsk = typeof preSharedKey === 'string' && preSharedKey.trim() ? preSharedKey.trim() : undefined;
+  const normalizedSupportEmail = typeof supportEmail === 'string' && supportEmail.trim()
+    ? supportEmail.trim().toLowerCase()
+    : `help@${normalizedDomain}`;
+
   const newOrg: Organization = {
     id: `org-${Date.now()}`,
-    name: name.trim(),
-    domain: domain.trim().toLowerCase(),
-    slug: name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-    plan: plan || 'professional',
-    status: 'active',
+    name: trimmedName,
+    domain: normalizedDomain,
+    slug: trimmedName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || `org-${Date.now()}`,
+    plan: normalizedPlan,
+    status: normalizedStatus,
     branding: {
-      productName: `${name.trim()} Support Hub`,
-      supportEmail: `help@${domain.trim().toLowerCase()}`,
+      productName: `${trimmedName} Support Hub`,
+      supportEmail: normalizedSupportEmail,
       primaryColor: '#0ea5e9',
       secondaryColor: '#6366f1',
-      portalTitle: `${name.trim()} Service Desk`,
-      portalWelcome: `Welcome to ${name.trim()} Enterprise IT Support Portal.`,
-      footerText: `© ${new Date().getFullYear()} ${name.trim()}. All rights reserved.`,
+      portalTitle: `${trimmedName} Service Desk`,
+      portalWelcome: `Welcome to ${trimmedName} Enterprise IT Support Portal.`,
+      footerText: `© ${new Date().getFullYear()} ${trimmedName}. All rights reserved.`,
     },
-    storageUsedMb: storageUsedMb || 45,
+    ...(normalizedPsk ? { preSharedKey: normalizedPsk } : {}),
+    ...(typeof notes === 'string' && notes.trim() ? { notes: notes.trim() } : {}),
+    storageUsedMb: Math.round(parsedUsed),
+    storageQuotaMb: Math.round(parsedQuota),
     ticketCount: 0,
     createdAt: new Date().toISOString(),
   };
 
   db.set('organizations', [...organizations, newOrg]);
-  logAudit(actor, 'org.created', 'setting', newOrg.id, `Created organization ${newOrg.name} (${newOrg.domain})`);
+  logAudit(actor, 'org.created', 'setting', newOrg.id, `Created organization ${newOrg.name} (${newOrg.domain}) with ${newOrg.storageQuotaMb} MB quota`);
   res.status(201).json(newOrg);
 });
 
 apiRouter.patch('/organizations/:id', (req: Request, res: Response) => {
   const { id } = req.params;
-  const organizations = db.get('organizations');
+  const actor = getOptionalActor(req);
+
+  if (!actor || (actor.role !== 'superadmin' && actor.role !== 'admin')) {
+    return res.status(403).json({ error: 'Only Super Admin or Admin can modify organization settings.' });
+  }
+
+  const organizations = db.get('organizations') || [];
   const idx = organizations.findIndex(o => o.id === id);
   if (idx === -1) return res.status(404).json({ error: 'Organization not found' });
 
-  const updated = { ...organizations[idx], ...req.body };
-  if (req.body.preSharedKey) {
-    if (!updated.systemSettings) {
-      updated.systemSettings = { ...(organizations[0]?.systemSettings as any) };
+  const existing = organizations[idx];
+  const body = req.body || {};
+
+  // Structural tenant mutations are restricted strictly to Super Admin
+  const superadminOnlyKeys = ['name', 'domain', 'slug', 'plan', 'status', 'storageQuotaMb', 'increaseStorageQuotaMb', 'storageUsedMb', 'notes'];
+  const touchesSuperadminOnly = superadminOnlyKeys.some((k) => body[k] !== undefined);
+  if (touchesSuperadminOnly && actor.role !== 'superadmin') {
+    return res.status(403).json({ error: 'Only Super Admin can modify organization details, status, or storage quota.' });
+  }
+
+  const updated: Organization = { ...existing };
+  const changes: string[] = [];
+  let statusChanged = false;
+  let quotaChanged = false;
+
+  if (body.name !== undefined) {
+    const trimmedName = typeof body.name === 'string' ? body.name.trim() : '';
+    if (!trimmedName) {
+      return res.status(400).json({ error: 'Organization name cannot be empty.' });
     }
-    updated.systemSettings = {
-      ...updated.systemSettings,
-      preSharedKey: req.body.preSharedKey,
+    if (trimmedName !== existing.name) {
+      changes.push(`name: "${existing.name}" → "${trimmedName}"`);
+      updated.name = trimmedName;
+      if (body.slug === undefined) {
+        updated.slug = trimmedName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || existing.slug;
+      }
+    }
+  }
+
+  if (body.domain !== undefined) {
+    const normalizedDomain = typeof body.domain === 'string' ? body.domain.trim().toLowerCase() : '';
+    if (!normalizedDomain) {
+      return res.status(400).json({ error: 'Organization domain cannot be empty.' });
+    }
+    if (organizations.some((o) => o.id !== id && o.domain.trim().toLowerCase() === normalizedDomain)) {
+      return res.status(400).json({ error: `Domain "${normalizedDomain}" is already assigned to another organization.` });
+    }
+    if (normalizedDomain !== existing.domain) {
+      changes.push(`domain: "${existing.domain}" → "${normalizedDomain}"`);
+      updated.domain = normalizedDomain;
+    }
+  }
+
+  if (body.slug !== undefined && typeof body.slug === 'string' && body.slug.trim()) {
+    updated.slug = body.slug.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-');
+  }
+
+  if (body.plan !== undefined) {
+    const validPlans = ['starter', 'professional', 'enterprise'] as const;
+    if (!validPlans.includes(body.plan)) {
+      return res.status(400).json({ error: 'Invalid subscription plan. Must be starter, professional, or enterprise.' });
+    }
+    if (body.plan !== existing.plan) {
+      changes.push(`plan: ${existing.plan} → ${body.plan}`);
+      updated.plan = body.plan;
+    }
+  }
+
+  if (body.status !== undefined) {
+    if (body.status !== 'active' && body.status !== 'suspended') {
+      return res.status(400).json({ error: 'Invalid status. Must be active or suspended.' });
+    }
+    if (body.status === 'suspended' && existing.status !== 'suspended') {
+      const otherActiveCount = organizations.filter((o) => o.id !== id && o.status !== 'suspended').length;
+      if (otherActiveCount === 0) {
+        return res.status(400).json({ error: 'Cannot deactivate the only active organization in the system.' });
+      }
+    }
+    if (body.status !== existing.status) {
+      statusChanged = true;
+      changes.push(`status: ${existing.status} → ${body.status}`);
+      updated.status = body.status;
+    }
+  }
+
+  const currentQuota =
+    typeof existing.storageQuotaMb === 'number' && Number.isFinite(existing.storageQuotaMb) && existing.storageQuotaMb >= 100
+      ? existing.storageQuotaMb
+      : existing.plan === 'enterprise'
+      ? 25600
+      : existing.plan === 'professional'
+      ? 10240
+      : 5120;
+
+  if (body.increaseStorageQuotaMb !== undefined) {
+    const delta = Number(body.increaseStorageQuotaMb);
+    if (!Number.isFinite(delta) || delta === 0) {
+      return res.status(400).json({ error: 'Storage quota adjustment must be a non-zero number.' });
+    }
+    const nextQuota = Math.round(currentQuota + delta);
+    if (nextQuota < 100 || nextQuota > 10485760) {
+      return res.status(400).json({ error: 'Resulting storage quota must be between 100 MB and 10,485,760 MB (10 TB).' });
+    }
+    updated.storageQuotaMb = nextQuota;
+    quotaChanged = true;
+    changes.push(`storageQuotaMb: ${currentQuota} MB → ${nextQuota} MB`);
+  } else if (body.storageQuotaMb !== undefined) {
+    const nextQuota = Math.round(Number(body.storageQuotaMb));
+    if (!Number.isFinite(nextQuota) || nextQuota < 100 || nextQuota > 10485760) {
+      return res.status(400).json({ error: 'Storage quota must be between 100 MB and 10,485,760 MB (10 TB).' });
+    }
+    if (nextQuota !== currentQuota) {
+      updated.storageQuotaMb = nextQuota;
+      quotaChanged = true;
+      changes.push(`storageQuotaMb: ${currentQuota} MB → ${nextQuota} MB`);
+    }
+  }
+
+  if (body.storageUsedMb !== undefined) {
+    const nextUsed = Math.round(Number(body.storageUsedMb));
+    if (!Number.isFinite(nextUsed) || nextUsed < 0) {
+      return res.status(400).json({ error: 'Storage used must be a non-negative number.' });
+    }
+    updated.storageUsedMb = nextUsed;
+  }
+
+  if (body.notes !== undefined) {
+    updated.notes = typeof body.notes === 'string' ? body.notes.trim() : '';
+  }
+
+  if (body.branding && typeof body.branding === 'object') {
+    updated.branding = {
+      ...existing.branding,
+      ...body.branding,
     };
   }
+
+  const baseSystemSettings = {
+    requireOtpForTicketSubmission: false,
+    enableTicketRating: true,
+    enableCategoryAutoAssign: true,
+    ...(organizations[0]?.systemSettings || {}),
+    ...(existing.systemSettings || {}),
+  };
+
+  if (body.systemSettings && typeof body.systemSettings === 'object') {
+    updated.systemSettings = {
+      ...baseSystemSettings,
+      ...body.systemSettings,
+    };
+  }
+
+  if (body.preSharedKey !== undefined && typeof body.preSharedKey === 'string') {
+    const trimmedPsk = body.preSharedKey.trim();
+    updated.preSharedKey = trimmedPsk || undefined;
+    if (trimmedPsk) {
+      updated.systemSettings = {
+        ...baseSystemSettings,
+        ...(updated.systemSettings || {}),
+        preSharedKey: trimmedPsk,
+      };
+    }
+  }
+
   organizations[idx] = updated;
   db.set('organizations', organizations);
-  res.json(organizations[idx]);
+
+  // Sync ticket organizationName if the organization was renamed
+  if (updated.name !== existing.name) {
+    const tickets = db.get('tickets') || [];
+    let modifiedTickets = false;
+    const syncedTickets = tickets.map((t) => {
+      if (t.organizationId === id) {
+        modifiedTickets = true;
+        return { ...t, organizationName: updated.name };
+      }
+      return t;
+    });
+    if (modifiedTickets) {
+      db.set('tickets', syncedTickets);
+    }
+  }
+
+  if (statusChanged) {
+    logAudit(
+      actor,
+      'org.status_changed',
+      'setting',
+      id,
+      `${updated.status === 'active' ? 'Activated' : 'Deactivated (Suspended)'} organization ${updated.name} (${updated.domain})`
+    );
+  } else if (quotaChanged) {
+    logAudit(
+      actor,
+      'org.quota_updated',
+      'setting',
+      id,
+      `Updated storage quota for ${updated.name} to ${updated.storageQuotaMb} MB`
+    );
+  } else if (changes.length > 0) {
+    logAudit(actor, 'org.updated', 'setting', id, `Modified organization ${updated.name}: ${changes.join(', ')}`);
+  }
+
+  const liveTickets = db.get('tickets') || [];
+  res.json({
+    ...updated,
+    ticketCount: liveTickets.filter((t) => t.organizationId === id).length,
+  });
 });
 
 apiRouter.delete('/organizations/:id', (req: Request, res: Response) => {
   const { id } = req.params;
-  const organizations = db.get('organizations');
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const actor = users.find(u => u.id === currentUserId) || users[0];
+  const organizations = db.get('organizations') || [];
+  const actor = getOptionalActor(req);
 
-  if (actor.role !== 'superadmin') {
+  if (!actor || actor.role !== 'superadmin') {
     return res.status(403).json({ error: 'Only Super Admin can delete organizations.' });
   }
 
@@ -1168,10 +1412,48 @@ apiRouter.delete('/organizations/:id', (req: Request, res: Response) => {
   if (!orgToDelete) return res.status(404).json({ error: 'Organization not found' });
 
   const remaining = organizations.filter(o => o.id !== id);
+  if (remaining.every((o) => o.status === 'suspended')) {
+    return res.status(400).json({ error: 'Cannot delete the only active organization. Activate another organization first.' });
+  }
+
   db.set('organizations', remaining);
 
-  logAudit(actor, 'org.deleted', 'setting', id, `Deleted organization ${orgToDelete.name} (${orgToDelete.domain})`);
-  res.json({ success: true, deletedOrgId: id });
+  // Re-point orphaned tickets to Unspecified so no ticket silently falls back to another org
+  const tickets = db.get('tickets') || [];
+  let reassignedTickets = 0;
+  const updatedTickets = tickets.map((t) => {
+    if (t.organizationId === id) {
+      reassignedTickets += 1;
+      return { ...t, organizationId: UNSPECIFIED_ORG_ID, organizationName: UNSPECIFIED_ORG_NAME };
+    }
+    return t;
+  });
+  if (reassignedTickets > 0) {
+    db.set('tickets', updatedTickets);
+  }
+
+  // Re-point non-superadmin users from deleted org to Unspecified
+  const allUsers = db.get('users') || [];
+  let updatedUsersCount = 0;
+  const updatedUsers = allUsers.map((u) => {
+    if (u.organizationId === id && u.role !== 'superadmin') {
+      updatedUsersCount += 1;
+      return { ...u, organizationId: UNSPECIFIED_ORG_ID };
+    }
+    return u;
+  });
+  if (updatedUsersCount > 0) {
+    db.set('users', updatedUsers);
+  }
+
+  logAudit(
+    actor,
+    'org.deleted',
+    'setting',
+    id,
+    `Deleted organization ${orgToDelete.name} (${orgToDelete.domain})${reassignedTickets > 0 ? ` — ${reassignedTickets} ticket(s) set to Unspecified` : ''}`
+  );
+  res.json({ success: true, deletedOrgId: id, reassignedTickets });
 });
 
 apiRouter.get('/departments', (req: Request, res: Response) => {
@@ -1330,9 +1612,12 @@ apiRouter.get('/tickets', (req: Request, res: Response) => {
         cleanTicket.assignedTechnicianName = undefined;
       }
     }
-    const matchedOrg = orgs.find(o => o.id === cleanTicket.organizationId);
-    if (matchedOrg) {
-      cleanTicket.organizationName = matchedOrg.name;
+    if (!cleanTicket.organizationId || cleanTicket.organizationId === UNSPECIFIED_ORG_ID) {
+      cleanTicket.organizationId = UNSPECIFIED_ORG_ID;
+      cleanTicket.organizationName = UNSPECIFIED_ORG_NAME;
+    } else {
+      const matchedOrg = orgs.find(o => o.id === cleanTicket.organizationId);
+      cleanTicket.organizationName = matchedOrg ? matchedOrg.name : (cleanTicket.organizationName || UNSPECIFIED_ORG_NAME);
     }
     const allSurveys = db.get('surveys') || [];
     const matchedSurvey = allSurveys.find(s => s.ticketId === cleanTicket.id);
@@ -1484,9 +1769,12 @@ apiRouter.get('/tickets/:id', (req: Request, res: Response) => {
     }
   }
   const orgsList = db.get('organizations') || [];
-  const matchedOrg = orgsList.find((o: any) => o.id === cleanTicket.organizationId);
-  if (matchedOrg) {
-    cleanTicket.organizationName = matchedOrg.name;
+  if (!cleanTicket.organizationId || cleanTicket.organizationId === UNSPECIFIED_ORG_ID) {
+    cleanTicket.organizationId = UNSPECIFIED_ORG_ID;
+    cleanTicket.organizationName = UNSPECIFIED_ORG_NAME;
+  } else {
+    const matchedOrg = orgsList.find((o: any) => o.id === cleanTicket.organizationId);
+    cleanTicket.organizationName = matchedOrg ? matchedOrg.name : (cleanTicket.organizationName || UNSPECIFIED_ORG_NAME);
   }
 
   const { status: slaStat, breachReason } = evaluateSlaStatus(cleanTicket);
@@ -1654,8 +1942,16 @@ apiRouter.post('/tickets', (req: Request, res: Response) => {
     requesterName: requesterName || matchedUser?.name || (targetEmail ? targetEmail.split('@')[0] : 'Guest User'),
     requesterEmail: targetEmail || matchedUser?.email || 'guest@portal.local',
     requesterEmployeeCode: req.body.requesterEmployeeCode || matchedUser?.employeeCode || (matchedUser?.name?.toLowerCase().includes('lakhan') ? 'CBPL2045' : undefined),
-    organizationId: organizationId || matchedUser?.organizationId || actor?.organizationId || currentOrg?.id || 'org-lakhan-tech',
-    organizationName: organizations.find(o => o.id === (organizationId || matchedUser?.organizationId || actor?.organizationId || currentOrg?.id))?.name || 'Lakhan Tech HQ',
+    organizationId: (() => {
+      if (organizationId) return organizationId;
+      if (channel === 'email') return UNSPECIFIED_ORG_ID;
+      return matchedUser?.organizationId || actor?.organizationId || currentOrg?.id || UNSPECIFIED_ORG_ID;
+    })(),
+    organizationName: (() => {
+      const resolvedId = organizationId || (channel === 'email' ? UNSPECIFIED_ORG_ID : (matchedUser?.organizationId || actor?.organizationId || currentOrg?.id || UNSPECIFIED_ORG_ID));
+      if (!resolvedId || resolvedId === UNSPECIFIED_ORG_ID) return UNSPECIFIED_ORG_NAME;
+      return organizations.find(o => o.id === resolvedId)?.name || UNSPECIFIED_ORG_NAME;
+    })(),
     departmentId: departmentId || matchedUser?.departmentId,
     locationId: locationId || matchedUser?.locationId,
     locationDesk: locationDesk || req.body.customFields?.locationDesk || customFields?.locationDesk || 'Desk #1',
@@ -1848,10 +2144,28 @@ apiRouter.patch('/tickets/:id', async (req: Request, res: Response) => {
     }
   }
 
-  // If actor is requester, they cannot assign technicians
+  // If actor is requester, they cannot assign technicians or reassign organization
   if (actor.role === 'requester') {
     delete updates.assignedTechnicianId;
     delete updates.assignedTechnicianName;
+    delete updates.organizationId;
+    delete updates.organizationName;
+  }
+
+  // If IT staff updates organizationId on a ticket, validate and sync organizationName
+  if (updates.organizationId !== undefined) {
+    const allOrgs = db.get('organizations') || [];
+    if (!updates.organizationId || updates.organizationId === UNSPECIFIED_ORG_ID) {
+      updates.organizationId = UNSPECIFIED_ORG_ID;
+      updates.organizationName = UNSPECIFIED_ORG_NAME;
+    } else {
+      const matchedOrg = allOrgs.find((o) => o.id === updates.organizationId);
+      if (!matchedOrg) {
+        return res.status(400).json({ error: 'Selected organization does not exist.' });
+      }
+      updates.organizationId = matchedOrg.id;
+      updates.organizationName = matchedOrg.name;
+    }
   }
 
   // If assignee changed, update technician name and enforce that requesters cannot be assigned tickets
