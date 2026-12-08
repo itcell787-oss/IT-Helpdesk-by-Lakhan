@@ -114,6 +114,8 @@ export interface Organization {
   systemSettings?: SystemSettings;
   preSharedKey?: string;
   storageUsedMb: number;
+  storageUsedKb?: number;
+  storageUsedBytes?: number;
   storageQuotaMb?: number;
   notes?: string;
   ticketCount: number;

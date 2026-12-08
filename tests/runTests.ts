@@ -1517,20 +1517,23 @@ async function runTestSuite() {
           domain: 'apexdynamics-test.io',
           plan: 'professional',
           storageQuotaMb: 10240,
+          storageUsedMb: 7777, // Must be ignored — server computes actual usage
           preSharedKey: 'Apex@2026',
         }),
       });
       const createdOrg = (await createOrgRes.json()) as any;
       assert(
-        'Superadmin creates organization with explicit storageQuotaMb and active status',
+        'Superadmin creates organization with explicit storageQuotaMb and server-computed actual storage usage',
         createOrgRes.status === 201 &&
           createdOrg.name === 'Apex Dynamics Test' &&
           createdOrg.storageQuotaMb === 10240 &&
-          createdOrg.storageUsedMb === 0 &&
+          typeof createdOrg.storageUsedBytes === 'number' &&
+          createdOrg.storageUsedBytes > 0 &&
+          createdOrg.storageUsedMb < 1 &&
           createdOrg.status === 'active'
       );
 
-      // 3. Superadmin modifies organization name, plan, and increases storage quota
+      // 3. Superadmin modifies organization name, plan, and increases storage quota (manual storageUsedMb override must be ignored)
       const modifyOrgRes = await fetch(`${baseUrl}/api/organizations/${createdOrg.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
@@ -1538,18 +1541,22 @@ async function runTestSuite() {
           name: 'Apex Dynamics Global',
           plan: 'enterprise',
           increaseStorageQuotaMb: 5120,
+          storageUsedMb: 9999, // Must be ignored — actual storage usage is read-only
           notes: 'Upgraded to Enterprise tier',
         }),
       });
       const modifiedOrg = (await modifyOrgRes.json()) as any;
       assert(
-        'Superadmin can modify organization and increase storage quota (+5 GB -> 15360 MB)',
+        'Superadmin can modify organization and increase storage quota (+5 GB -> 15360 MB) while storageUsedMb stays read-only',
         modifyOrgRes.status === 200 &&
           modifiedOrg.name === 'Apex Dynamics Global' &&
           modifiedOrg.plan === 'enterprise' &&
           modifiedOrg.storageQuotaMb === 15360 &&
+          modifiedOrg.storageUsedMb < 1 &&
           modifiedOrg.notes === 'Upgraded to Enterprise tier'
       );
+
+      const bytesBeforeTicket = modifiedOrg.storageUsedBytes as number;
 
       // 4. Superadmin deactivates (suspends) organization -> blocks new registration for that org
       const deactivateRes = await fetch(`${baseUrl}/api/organizations/${createdOrg.id}`, {
@@ -1609,7 +1616,7 @@ async function runTestSuite() {
           inboundJson.ticket?.organizationName === 'Unspecified'
       );
 
-      // 7. Staff can classify an Unspecified ticket to a specific organization, and deleting that org resets ticket to Unspecified
+      // 7. Staff can classify an Unspecified ticket to a specific organization -> actual storage usage grows automatically
       const classifyRes = await fetch(`${baseUrl}/api/tickets/${inboundJson.ticket.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
@@ -1621,6 +1628,18 @@ async function runTestSuite() {
         classifyRes.status === 200 &&
           classifiedTicket.organizationId === createdOrg.id &&
           classifiedTicket.organizationName === 'Apex Dynamics Global'
+      );
+
+      const listOrgsRes = await fetch(`${baseUrl}/api/organizations`, {
+        headers: { 'x-user-id': superadmin.id },
+      });
+      const listOrgs = (await listOrgsRes.json()) as any[];
+      const orgAfterTicket = listOrgs.find((o) => o.id === createdOrg.id);
+      assert(
+        'Organization actual storage usage increases automatically when tickets are linked to it',
+        Boolean(orgAfterTicket) &&
+          typeof orgAfterTicket.storageUsedBytes === 'number' &&
+          orgAfterTicket.storageUsedBytes > bytesBeforeTicket
       );
 
       // 8. Superadmin deletes the test organization -> linked ticket becomes Unspecified (never falls back to Lakhan Tech)

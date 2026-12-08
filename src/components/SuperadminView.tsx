@@ -817,7 +817,6 @@ export const SuperadminView: React.FC<SuperadminViewProps> = ({
   const [editOrgPlan, setEditOrgPlan] = useState<'starter' | 'professional' | 'enterprise'>('professional');
   const [editOrgStatus, setEditOrgStatus] = useState<'active' | 'suspended'>('active');
   const [editOrgQuotaMb, setEditOrgQuotaMb] = useState(5120);
-  const [editOrgUsedMb, setEditOrgUsedMb] = useState(0);
   const [editOrgPsk, setEditOrgPsk] = useState('');
   const [editOrgSupportEmail, setEditOrgSupportEmail] = useState('');
   const [editOrgNotes, setEditOrgNotes] = useState('');
@@ -836,12 +835,31 @@ export const SuperadminView: React.FC<SuperadminViewProps> = ({
       ? 10240
       : 5120;
 
-  const formatStorageSize = (mb: number) => {
+  const formatStorageSize = (mb: number, bytes?: number) => {
+    if (typeof bytes === 'number' && Number.isFinite(bytes) && bytes >= 0) {
+      if (bytes === 0) return '0 KB';
+      if (bytes < 1024) return `${bytes} B`;
+      if (bytes < 1024 * 1024) {
+        const kb = bytes / 1024;
+        return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB`;
+      }
+      if (bytes < 1024 * 1024 * 1024) {
+        const computedMb = bytes / (1024 * 1024);
+        return `${computedMb < 10 ? computedMb.toFixed(2) : computedMb.toFixed(1)} MB`;
+      }
+      const computedGb = bytes / (1024 * 1024 * 1024);
+      return `${Number.isInteger(computedGb) ? computedGb : computedGb.toFixed(2)} GB`;
+    }
+    if (!Number.isFinite(mb) || mb <= 0) return '0 KB';
     if (mb >= 1024) {
       const gb = mb / 1024;
       return `${Number.isInteger(gb) ? gb : gb.toFixed(1)} GB`;
     }
-    return `${Math.round(mb)} MB`;
+    if (mb >= 1) {
+      return `${Number.isInteger(mb) ? mb : mb.toFixed(mb < 10 ? 2 : 1)} MB`;
+    }
+    const kb = mb * 1024;
+    return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB`;
   };
 
   // New Agent form state
@@ -868,6 +886,10 @@ export const SuperadminView: React.FC<SuperadminViewProps> = ({
   const suspendedOrganizationsCount = organizations.filter((o) => o.status === 'suspended').length;
   const totalAllocatedQuotaMb = organizations.reduce((acc, o) => acc + getOrgQuotaMb(o), 0);
   const totalUsedStorageMb = organizations.reduce((acc, o) => acc + (o.storageUsedMb || 0), 0);
+  const totalUsedStorageBytes = organizations.reduce(
+    (acc, o) => acc + (typeof o.storageUsedBytes === 'number' ? o.storageUsedBytes : Math.round((o.storageUsedMb || 0) * 1024 * 1024)),
+    0
+  );
 
   const agentsList = users.filter((u) => u.role === 'technician' || u.role === 'manager' || u.role === 'admin' || u.role === 'superadmin');
   const filteredAgents = agentsList.filter((a) => {
@@ -899,7 +921,6 @@ export const SuperadminView: React.FC<SuperadminViewProps> = ({
     setEditOrgPlan(org.plan);
     setEditOrgStatus(org.status === 'suspended' ? 'suspended' : 'active');
     setEditOrgQuotaMb(getOrgQuotaMb(org));
-    setEditOrgUsedMb(org.storageUsedMb || 0);
     setEditOrgPsk(org.preSharedKey || org.systemSettings?.preSharedKey || '');
     setEditOrgSupportEmail(org.branding?.supportEmail || `help@${org.domain}`);
     setEditOrgNotes(org.notes || '');
@@ -923,7 +944,6 @@ export const SuperadminView: React.FC<SuperadminViewProps> = ({
         plan: orgPlan,
         status: orgStatus,
         storageQuotaMb: Math.max(100, Number(orgQuotaMb) || 5120),
-        storageUsedMb: 0,
         preSharedKey: orgPsk.trim() || undefined,
         ...(orgSupportEmail.trim() ? { supportEmail: orgSupportEmail.trim() } as any : {}),
       });
@@ -953,7 +973,6 @@ export const SuperadminView: React.FC<SuperadminViewProps> = ({
         plan: editOrgPlan,
         status: editOrgStatus,
         storageQuotaMb: Math.max(100, Number(editOrgQuotaMb) || 5120),
-        storageUsedMb: Math.max(0, Number(editOrgUsedMb) || 0),
         preSharedKey: editOrgPsk.trim(),
         notes: editOrgNotes.trim(),
         branding: {
@@ -2752,7 +2771,7 @@ export const SuperadminView: React.FC<SuperadminViewProps> = ({
                 {formatStorageSize(totalAllocatedQuotaMb)}
               </div>
               <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
-                {formatStorageSize(totalUsedStorageMb)} used across tenants
+                {formatStorageSize(totalUsedStorageMb, totalUsedStorageBytes)} used across tenants
               </div>
             </div>
           </div>
@@ -2845,7 +2864,10 @@ export const SuperadminView: React.FC<SuperadminViewProps> = ({
                     filteredOrganizations.map((org) => {
                       const quotaMb = getOrgQuotaMb(org);
                       const usedMb = org.storageUsedMb || 0;
-                      const usagePct = Math.min(100, Math.round((usedMb / Math.max(1, quotaMb)) * 100));
+                      const usedBytes = typeof org.storageUsedBytes === 'number' ? org.storageUsedBytes : Math.round(usedMb * 1024 * 1024);
+                      const exactPct = (usedBytes / Math.max(1, quotaMb * 1024 * 1024)) * 100;
+                      const usagePct = Math.min(100, Math.round(exactPct));
+                      const usagePctLabel = usedBytes > 0 && usagePct === 0 ? '<1%' : `${usagePct}%`;
                       const isSuspended = org.status === 'suspended';
                       const isSoleActive = !isSuspended && activeOrganizationsCount <= 1;
                       const isOnlyOrg = organizations.length <= 1;
@@ -2893,16 +2915,16 @@ export const SuperadminView: React.FC<SuperadminViewProps> = ({
                           <td className="py-3 px-3 min-w-[185px]">
                             <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-slate-700 dark:text-slate-300">
                               <span>
-                                {formatStorageSize(usedMb)} / <strong className="text-slate-900 dark:text-white">{formatStorageSize(quotaMb)}</strong>
+                                {formatStorageSize(usedMb, org.storageUsedBytes)} / <strong className="text-slate-900 dark:text-white">{formatStorageSize(quotaMb)}</strong>
                               </span>
-                              <span className="text-[10px] text-slate-500 dark:text-slate-400">{usagePct}%</span>
+                              <span className="text-[10px] text-slate-500 dark:text-slate-400">{usagePctLabel}</span>
                             </div>
                             <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden mt-1">
                               <div
                                 className={`h-full rounded-full transition-all ${
                                   usagePct >= 90 ? 'bg-rose-500' : usagePct >= 70 ? 'bg-amber-500' : 'bg-emerald-500'
                                 }`}
-                                style={{ width: `${Math.max(usagePct > 0 ? 4 : 0, usagePct)}%` }}
+                                style={{ width: `${Math.max(usedBytes > 0 ? 3 : 0, usagePct)}%` }}
                               />
                             </div>
                           </td>
@@ -4890,14 +4912,43 @@ sudo nginx -t && sudo systemctl reload nginx`}
                 </div>
 
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Current Storage Used (MB)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    value={editOrgUsedMb}
-                    onChange={(e) => setEditOrgUsedMb(Number(e.target.value))}
-                    className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100 font-mono"
-                  />
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">Actual Storage Used</label>
+                    <span className="text-[10px] font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                      Auto-calculated
+                    </span>
+                  </div>
+                  <div className="px-3 py-2 rounded-lg bg-slate-100/80 dark:bg-slate-900/70 border border-slate-200 dark:border-white/10 space-y-1.5">
+                    <div className="flex items-center justify-between text-xs font-mono">
+                      <span className="font-semibold text-slate-900 dark:text-white">
+                        {formatStorageSize(orgToEdit.storageUsedMb || 0, orgToEdit.storageUsedBytes)}
+                      </span>
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                        of {formatStorageSize(editOrgQuotaMb)}
+                      </span>
+                    </div>
+                    <div className="w-full h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-emerald-500 transition-all"
+                        style={{
+                          width: `${Math.max(
+                            (orgToEdit.storageUsedBytes ?? (orgToEdit.storageUsedMb || 0) * 1024 * 1024) > 0 ? 3 : 0,
+                            Math.min(
+                              100,
+                              Math.round(
+                                ((orgToEdit.storageUsedBytes ?? (orgToEdit.storageUsedMb || 0) * 1024 * 1024) /
+                                  Math.max(1, editOrgQuotaMb * 1024 * 1024)) *
+                                  100
+                              )
+                            )
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                    <p className="text-[10px] leading-snug text-slate-500 dark:text-slate-400">
+                      Live read-only usage measured from org tickets, attachments, users, and assets.
+                    </p>
+                  </div>
                 </div>
               </div>
 
@@ -4976,14 +5027,24 @@ sudo nginx -t && sudo systemctl reload nginx`}
             <div className="p-3 rounded-xl bg-slate-100 dark:bg-slate-900/70 border border-slate-200 dark:border-white/10 space-y-1.5">
               <div className="text-xs font-bold text-slate-900 dark:text-white">{orgForQuota.name}</div>
               <div className="flex items-center justify-between text-[11px] font-mono text-slate-600 dark:text-slate-400">
-                <span>Used: {formatStorageSize(orgForQuota.storageUsedMb || 0)}</span>
+                <span>Actual Used: {formatStorageSize(orgForQuota.storageUsedMb || 0, orgForQuota.storageUsedBytes)}</span>
                 <span>Current Quota: {formatStorageSize(getOrgQuotaMb(orgForQuota))}</span>
               </div>
               <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                 <div
                   className="h-full rounded-full bg-cyan-500 transition-all"
                   style={{
-                    width: `${Math.min(100, Math.round(((orgForQuota.storageUsedMb || 0) / Math.max(1, quotaTargetMb)) * 100))}%`,
+                    width: `${Math.max(
+                      (orgForQuota.storageUsedBytes ?? (orgForQuota.storageUsedMb || 0) * 1024 * 1024) > 0 ? 3 : 0,
+                      Math.min(
+                        100,
+                        Math.round(
+                          ((orgForQuota.storageUsedBytes ?? (orgForQuota.storageUsedMb || 0) * 1024 * 1024) /
+                            Math.max(1, quotaTargetMb * 1024 * 1024)) *
+                            100
+                        )
+                      )
+                    )}%`,
                   }}
                 />
               </div>

@@ -73,9 +73,9 @@ export const initialOrganizations: Organization[] = [
       portalWelcome: 'Corporate technology support for banking and trading desks.',
       footerText: 'Acme Financial IT Operations',
     },
-    storageUsedMb: 185,
+    storageUsedMb: 0,
     storageQuotaMb: 10240,
-    ticketCount: 46,
+    ticketCount: 0,
     createdAt: '2026-02-15T09:30:00Z',
   },
 ];

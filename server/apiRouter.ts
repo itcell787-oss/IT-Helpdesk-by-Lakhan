@@ -1344,18 +1344,98 @@ apiRouter.post('/auth/register', (req: Request, res: Response) => {
 // -------------------------------------------------------------
 // Organizations, Departments, Teams, Locations
 // -------------------------------------------------------------
+const computeOrganizationStorageStats = (org: Organization) => {
+  const tickets = db.get('tickets') || [];
+  const comments = db.get('comments') || [];
+  const tasks = db.get('tasks') || [];
+  const workLogs = db.get('workLogs') || [];
+  const surveys = db.get('surveys') || [];
+  const approvalRequests = db.get('approvalRequests') || [];
+  const users = db.get('users') || [];
+  const departments = db.get('departments') || [];
+  const locations = db.get('locations') || [];
+  const teams = db.get('teams') || [];
+  const assets = db.get('assets') || [];
+
+  const orgTickets = tickets.filter((t) => t.organizationId === org.id);
+  const orgTicketIds = new Set(orgTickets.map((t) => t.id));
+  const orgUsers = users.filter((u) => u.organizationId === org.id);
+  const orgUserIds = new Set(orgUsers.map((u) => u.id));
+  const orgDepartments = departments.filter((d) => d.organizationId === org.id);
+  const orgDeptIds = new Set(orgDepartments.map((d) => d.id));
+  const orgLocations = locations.filter((l) => l.organizationId === org.id);
+  const orgLocIds = new Set(orgLocations.map((l) => l.id));
+  const orgTeams = teams.filter((t) => t.organizationId === org.id);
+
+  const orgComments = comments.filter((c) => orgTicketIds.has(c.ticketId));
+  const orgTasks = tasks.filter((t) => orgTicketIds.has(t.ticketId));
+  const orgWorkLogs = workLogs.filter((w) => orgTicketIds.has(w.ticketId));
+  const orgSurveys = surveys.filter((s) => orgTicketIds.has(s.ticketId));
+  const orgApprovals = approvalRequests.filter((a) => orgTicketIds.has(a.ticketId));
+  const orgAssets = assets.filter(
+    (a) =>
+      (a.assignedUserId && orgUserIds.has(a.assignedUserId)) ||
+      (a.departmentId && orgDeptIds.has(a.departmentId)) ||
+      (a.locationId && orgLocIds.has(a.locationId))
+  );
+
+  let totalBytes = 0;
+  const addSerializedBytes = (value: unknown) => {
+    try {
+      totalBytes += Buffer.byteLength(JSON.stringify(value), 'utf8');
+    } catch {
+      // Ignore unserializable objects
+    }
+  };
+
+  addSerializedBytes(org);
+  addSerializedBytes(orgTickets);
+  addSerializedBytes(orgComments);
+  addSerializedBytes(orgTasks);
+  addSerializedBytes(orgWorkLogs);
+  addSerializedBytes(orgSurveys);
+  addSerializedBytes(orgApprovals);
+  addSerializedBytes(orgUsers);
+  addSerializedBytes(orgDepartments);
+  addSerializedBytes(orgLocations);
+  addSerializedBytes(orgTeams);
+  addSerializedBytes(orgAssets);
+
+  // Include external attachment byte sizes (skip data: URIs already counted inside ticket JSON)
+  for (const ticket of orgTickets) {
+    if (Array.isArray(ticket.attachments)) {
+      for (const att of ticket.attachments) {
+        if (typeof att?.size === 'number' && Number.isFinite(att.size) && att.size > 0) {
+          const isInlineDataUri = typeof att.url === 'string' && att.url.startsWith('data:');
+          if (!isInlineDataUri) {
+            totalBytes += Math.round(att.size);
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    ticketCount: orgTickets.length,
+    storageUsedBytes: totalBytes,
+    storageUsedKb: Number((totalBytes / 1024).toFixed(1)),
+    storageUsedMb: Number((totalBytes / (1024 * 1024)).toFixed(3)),
+  };
+};
+
 apiRouter.get('/organizations', (req: Request, res: Response) => {
   const organizations = db.get('organizations') || [];
-  const tickets = db.get('tickets') || [];
   const enriched = organizations.map((org) => {
-    const liveTicketCount = tickets.filter((t) => t.organizationId === org.id).length;
     const defaultQuota = org.plan === 'enterprise' ? 25600 : org.plan === 'professional' ? 10240 : 5120;
+    const stats = computeOrganizationStorageStats(org);
     return {
       ...org,
       status: org.status === 'suspended' ? 'suspended' : 'active',
-      storageUsedMb: typeof org.storageUsedMb === 'number' && Number.isFinite(org.storageUsedMb) ? org.storageUsedMb : 0,
       storageQuotaMb: typeof org.storageQuotaMb === 'number' && Number.isFinite(org.storageQuotaMb) && org.storageQuotaMb >= 100 ? org.storageQuotaMb : defaultQuota,
-      ticketCount: liveTicketCount,
+      storageUsedMb: stats.storageUsedMb,
+      storageUsedKb: stats.storageUsedKb,
+      storageUsedBytes: stats.storageUsedBytes,
+      ticketCount: stats.ticketCount,
     };
   });
   res.json(enriched);
@@ -1369,7 +1449,7 @@ apiRouter.post('/organizations', (req: Request, res: Response) => {
     return res.status(403).json({ error: 'Only Super Admin can provision new organizations.' });
   }
 
-  const { name, domain, plan, status, storageQuotaMb, storageUsedMb, preSharedKey, supportEmail, notes } = req.body || {};
+  const { name, domain, plan, status, storageQuotaMb, preSharedKey, supportEmail, notes } = req.body || {};
   const trimmedName = typeof name === 'string' ? name.trim() : '';
   const normalizedDomain = typeof domain === 'string' ? domain.trim().toLowerCase() : '';
 
@@ -1389,11 +1469,6 @@ apiRouter.post('/organizations', (req: Request, res: Response) => {
   const parsedQuota = storageQuotaMb !== undefined ? Number(storageQuotaMb) : defaultQuotaForPlan;
   if (!Number.isFinite(parsedQuota) || parsedQuota < 100 || parsedQuota > 10485760) {
     return res.status(400).json({ error: 'Storage quota must be between 100 MB and 10,485,760 MB (10 TB).' });
-  }
-
-  const parsedUsed = storageUsedMb !== undefined ? Number(storageUsedMb) : 0;
-  if (!Number.isFinite(parsedUsed) || parsedUsed < 0) {
-    return res.status(400).json({ error: 'Storage used must be a non-negative number.' });
   }
 
   const normalizedPsk = typeof preSharedKey === 'string' && preSharedKey.trim() ? preSharedKey.trim() : undefined;
@@ -1419,7 +1494,7 @@ apiRouter.post('/organizations', (req: Request, res: Response) => {
     },
     ...(normalizedPsk ? { preSharedKey: normalizedPsk } : {}),
     ...(typeof notes === 'string' && notes.trim() ? { notes: notes.trim() } : {}),
-    storageUsedMb: Math.round(parsedUsed),
+    storageUsedMb: 0,
     storageQuotaMb: Math.round(parsedQuota),
     ticketCount: 0,
     createdAt: new Date().toISOString(),
@@ -1427,7 +1502,14 @@ apiRouter.post('/organizations', (req: Request, res: Response) => {
 
   db.set('organizations', [...organizations, newOrg]);
   logAudit(actor, 'org.created', 'setting', newOrg.id, `Created organization ${newOrg.name} (${newOrg.domain}) with ${newOrg.storageQuotaMb} MB quota`);
-  res.status(201).json(newOrg);
+  const stats = computeOrganizationStorageStats(newOrg);
+  res.status(201).json({
+    ...newOrg,
+    storageUsedMb: stats.storageUsedMb,
+    storageUsedKb: stats.storageUsedKb,
+    storageUsedBytes: stats.storageUsedBytes,
+    ticketCount: stats.ticketCount,
+  });
 });
 
 apiRouter.patch('/organizations/:id', (req: Request, res: Response) => {
@@ -1445,8 +1527,8 @@ apiRouter.patch('/organizations/:id', (req: Request, res: Response) => {
   const existing = organizations[idx];
   const body = req.body || {};
 
-  // Structural tenant mutations are restricted strictly to Super Admin
-  const superadminOnlyKeys = ['name', 'domain', 'slug', 'plan', 'status', 'storageQuotaMb', 'increaseStorageQuotaMb', 'storageUsedMb', 'notes'];
+  // Structural tenant mutations are restricted strictly to Super Admin (storageUsedMb is strictly server-computed & read-only)
+  const superadminOnlyKeys = ['name', 'domain', 'slug', 'plan', 'status', 'storageQuotaMb', 'increaseStorageQuotaMb', 'notes'];
   const touchesSuperadminOnly = superadminOnlyKeys.some((k) => body[k] !== undefined);
   if (touchesSuperadminOnly && actor.role !== 'superadmin') {
     return res.status(403).json({ error: 'Only Super Admin can modify organization details, status, or storage quota.' });
@@ -1550,14 +1632,6 @@ apiRouter.patch('/organizations/:id', (req: Request, res: Response) => {
     }
   }
 
-  if (body.storageUsedMb !== undefined) {
-    const nextUsed = Math.round(Number(body.storageUsedMb));
-    if (!Number.isFinite(nextUsed) || nextUsed < 0) {
-      return res.status(400).json({ error: 'Storage used must be a non-negative number.' });
-    }
-    updated.storageUsedMb = nextUsed;
-  }
-
   if (body.notes !== undefined) {
     updated.notes = typeof body.notes === 'string' ? body.notes.trim() : '';
   }
@@ -1595,6 +1669,9 @@ apiRouter.patch('/organizations/:id', (req: Request, res: Response) => {
       };
     }
   }
+
+  const liveStats = computeOrganizationStorageStats(updated);
+  updated.storageUsedMb = liveStats.storageUsedMb;
 
   organizations[idx] = updated;
   db.set('organizations', organizations);
@@ -1635,10 +1712,13 @@ apiRouter.patch('/organizations/:id', (req: Request, res: Response) => {
     logAudit(actor, 'org.updated', 'setting', id, `Modified organization ${updated.name}: ${changes.join(', ')}`);
   }
 
-  const liveTickets = db.get('tickets') || [];
+  const finalStats = computeOrganizationStorageStats(updated);
   res.json({
     ...updated,
-    ticketCount: liveTickets.filter((t) => t.organizationId === id).length,
+    storageUsedMb: finalStats.storageUsedMb,
+    storageUsedKb: finalStats.storageUsedKb,
+    storageUsedBytes: finalStats.storageUsedBytes,
+    ticketCount: finalStats.ticketCount,
   });
 });
 
