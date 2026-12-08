@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Building2,
   Layers,
@@ -30,6 +30,19 @@ import {
   Grid3X3,
   Printer,
   FileSpreadsheet,
+  Copy,
+  ClipboardPaste,
+  Undo2,
+  Redo2,
+  Maximize2,
+  Minimize2,
+  BookmarkPlus,
+  FolderOpen,
+  ArrowRightLeft,
+  CheckSquare,
+  Hash,
+  MousePointer2,
+  UserMinus,
 } from 'lucide-react';
 import {
   Asset,
@@ -38,6 +51,7 @@ import {
   SeatingCell,
   SeatingCellKind,
   SeatingFloor,
+  SeatingFloorTemplate,
   User as UserType,
   UserRole,
 } from '../types';
@@ -296,6 +310,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
 
   // Floor designer & draft state
   const [designMode, setDesignMode] = useState(false);
+  const [isFullScreen, setIsFullScreen] = useState(false);
   const [activeTool, setActiveTool] = useState<DesignerTool>('select');
   const [draftRows, setDraftRows] = useState(12);
   const [draftCols, setDraftCols] = useState(13);
@@ -306,8 +321,58 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
   const [syncDeskToAssetsOnSave, setSyncDeskToAssetsOnSave] = useState(true);
   const [savingFloor, setSavingFloor] = useState(false);
 
-  // Selected cell in schema
+  // Undo / Redo history
+  const [undoStack, setUndoStack] = useState<Array<{ rows: number; cols: number; cells: SeatingCell[] }>>([]);
+  const [redoStack, setRedoStack] = useState<Array<{ rows: number; cols: number; cells: SeatingCell[] }>>([]);
+
+  // Single + Multi-Cell Selection & Marquee Drag
   const [selectedCellId, setSelectedCellId] = useState<string | null>(null);
+  const [selectedCoords, setSelectedCoords] = useState<string[]>([]);
+  const [selectionAnchor, setSelectionAnchor] = useState<{ row: number; col: number } | null>(null);
+  const [dragBox, setDragBox] = useState<{
+    startRow: number;
+    startCol: number;
+    endRow: number;
+    endCol: number;
+    additive: boolean;
+  } | null>(null);
+  const isPaintingRef = useRef(false);
+  const paintedCoordsRef = useRef<Set<string>>(new Set());
+  const skipNextClickRef = useRef(false);
+
+  // Cross-floor Cell / Block Clipboard
+  const [clipboard, setClipboard] = useState<{
+    cells: Array<Omit<SeatingCell, 'id'> & { relRow: number; relCol: number }>;
+    width: number;
+    height: number;
+    sourceLabel: string;
+  } | null>(null);
+  const [pasteKeepEmpty, setPasteKeepEmpty] = useState(true);
+
+  // Mass Update Panel Controls
+  const [massDeskPrefix, setMassDeskPrefix] = useState('F1-D');
+  const [massDeskStart, setMassDeskStart] = useState(1);
+  const [massDeskPad, setMassDeskPad] = useState(2);
+  const [massDeskDirection, setMassDeskDirection] = useState<'row' | 'col'>('row');
+  const [massIncludeEmptySlots, setMassIncludeEmptySlots] = useState(true);
+  const [massZoneKind, setMassZoneKind] = useState<SeatingCellKind>('seat');
+  const [massZoneLabel, setMassZoneLabel] = useState('');
+  const [massZoneColor, setMassZoneColor] = useState('#38bdf8');
+
+  // Custom Floor Templates & Floor-to-Floor Copy
+  const [templates, setTemplates] = useState<SeatingFloorTemplate[]>([]);
+  const [showTemplatesModal, setShowTemplatesModal] = useState(false);
+  const [showSaveTemplateModal, setShowSaveTemplateModal] = useState(false);
+  const [tplName, setTplName] = useState('');
+  const [tplDescription, setTplDescription] = useState('');
+
+  const [showCopyFloorModal, setShowCopyFloorModal] = useState(false);
+  const [copySourceKey, setCopySourceKey] = useState(''); // `${buildingId}::${floorId}`
+  const [copyTargetKeys, setCopyTargetKeys] = useState<string[]>([]);
+  const [copyClearUsers, setCopyClearUsers] = useState(true);
+  const [copyAutoPrefix, setCopyAutoPrefix] = useState(true);
+  const [copyGridDims, setCopyGridDims] = useState(true);
+
   const [quickAssignAssetId, setQuickAssignAssetId] = useState('');
   const [assigningAssetBusy, setAssigningAssetBusy] = useState(false);
 
@@ -319,7 +384,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
   const [bldgFloorCount, setBldgFloorCount] = useState(4);
   const [bldgPerFloorCap, setBldgPerFloorCap] = useState(100);
   const [bldgTotalCap, setBldgTotalCap] = useState(400);
-  const [bldgPreset, setBldgPreset] = useState<'office_template' | 'desk_rows' | 'blank'>('office_template');
+  const [bldgPreset, setBldgPreset] = useState<string>('office_template');
   const [bldgNotes, setBldgNotes] = useState('');
   const [submittingModal, setSubmittingModal] = useState(false);
 
@@ -330,7 +395,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
   const [flrCapacity, setFlrCapacity] = useState(100);
   const [flrRows, setFlrRows] = useState(12);
   const [flrCols, setFlrCols] = useState(13);
-  const [flrPreset, setFlrPreset] = useState<'office_template' | 'desk_rows' | 'blank'>('office_template');
+  const [flrPreset, setFlrPreset] = useState<string>('office_template');
 
   const [confirmDelete, setConfirmDelete] = useState<
     | { kind: 'building'; building: SeatingBuilding }
@@ -345,8 +410,12 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
     }
     setLoading(true);
     try {
-      const data = await api.getSeatingBuildings();
-      setBuildings(Array.isArray(data) ? data : []);
+      const [bldgData, tplData] = await Promise.all([
+        api.getSeatingBuildings(),
+        api.getSeatingTemplates().catch(() => []),
+      ]);
+      setBuildings(Array.isArray(bldgData) ? bldgData : []);
+      setTemplates(Array.isArray(tplData) ? tplData : []);
     } catch (err: any) {
       setFeedback({ type: 'error', text: err?.message || 'Failed to load seating floor plans.' });
     } finally {
@@ -357,6 +426,16 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
   useEffect(() => {
     loadBuildings();
   }, [loadBuildings]);
+
+  // Lock background page scroll while browser-tab full-screen designer is active
+  useEffect(() => {
+    if (!isFullScreen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [isFullScreen]);
 
   // Always resolve to an organization that actually exists in the dropdown (guards against stale/deleted user.organizationId)
   const effectiveOrgId = useMemo(() => {
@@ -425,10 +504,19 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
       setDraftCells(activeFloor.cells || []);
       setHasUnsavedChanges(false);
       setSelectedCellId(null);
+      setSelectedCoords([]);
+      setSelectionAnchor(null);
+      setUndoStack([]);
+      setRedoStack([]);
+      setMassDeskPrefix(`F${activeFloor.levelNumber || 1}-D`);
     } else {
       setDraftCells([]);
       setHasUnsavedChanges(false);
       setSelectedCellId(null);
+      setSelectedCoords([]);
+      setSelectionAnchor(null);
+      setUndoStack([]);
+      setRedoStack([]);
     }
   }, [activeFloor]);
 
@@ -582,15 +670,545 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
     return `${prefix}-D${String(next).padStart(2, '0')}`;
   };
 
-  const handleEmptyGridCellClick = (row: number, col: number) => {
+  const selectedCoordSet = useMemo(() => new Set(selectedCoords), [selectedCoords]);
+
+  const selectedCells = useMemo(() => {
+    const map = new Map<string, SeatingCell>();
+    for (const key of selectedCoords) {
+      const cell = occupiedMap.get(key);
+      if (cell) map.set(cell.id, cell);
+    }
+    if (map.size === 0 && selectedCellId) {
+      const single = draftCells.find((c) => c.id === selectedCellId);
+      if (single) map.set(single.id, single);
+    }
+    return Array.from(map.values());
+  }, [selectedCoords, occupiedMap, selectedCellId, draftCells]);
+
+  const selectedCellIdSet = useMemo(() => new Set(selectedCells.map((c) => c.id)), [selectedCells]);
+
+  const selectedEmptyCoords = useMemo(() => {
+    const out: Array<{ row: number; col: number }> = [];
+    for (const key of selectedCoords) {
+      if (!occupiedMap.has(key)) {
+        const [rStr, cStr] = key.split(':');
+        const row = Number(rStr);
+        const col = Number(cStr);
+        if (Number.isInteger(row) && Number.isInteger(col) && row >= 0 && col >= 0 && row < draftRows && col < draftCols) {
+          out.push({ row, col });
+        }
+      }
+    }
+    return out;
+  }, [selectedCoords, occupiedMap, draftRows, draftCols]);
+
+  const isMultiOrEmptySelection =
+    selectedCells.length > 1 ||
+    selectedCoords.length > 1 ||
+    (selectedEmptyCoords.length > 0 && selectedCells.length === 0);
+
+  const pushHistory = useCallback(() => {
+    setUndoStack((prev) => [...prev.slice(-39), { rows: draftRows, cols: draftCols, cells: draftCells }]);
+    setRedoStack([]);
+  }, [draftRows, draftCols, draftCells]);
+
+  const handleUndo = useCallback(() => {
+    setUndoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setRedoStack((rPrev) => [...rPrev.slice(-39), { rows: draftRows, cols: draftCols, cells: draftCells }]);
+      setDraftRows(last.rows);
+      setDraftCols(last.cols);
+      setDraftCells(last.cells);
+      setHasUnsavedChanges(true);
+      return prev.slice(0, -1);
+    });
+  }, [draftRows, draftCols, draftCells]);
+
+  const handleRedo = useCallback(() => {
+    setRedoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev[prev.length - 1];
+      setUndoStack((uPrev) => [...uPrev.slice(-39), { rows: draftRows, cols: draftCols, cells: draftCells }]);
+      setDraftRows(next.rows);
+      setDraftCols(next.cols);
+      setDraftCells(next.cells);
+      setHasUnsavedChanges(true);
+      return prev.slice(0, -1);
+    });
+  }, [draftRows, draftCols, draftCells]);
+
+  const clearSelection = useCallback(() => {
+    setSelectedCellId(null);
+    setSelectedCoords([]);
+    setSelectionAnchor(null);
+  }, []);
+
+  const getRectCoords = (r1: number, c1: number, r2: number, c2: number): string[] => {
+    const minR = Math.max(0, Math.min(r1, r2));
+    const maxR = Math.min(draftRows - 1, Math.max(r1, r2));
+    const minC = Math.max(0, Math.min(c1, c2));
+    const maxC = Math.min(draftCols - 1, Math.max(c1, c2));
+    const coords: string[] = [];
+    for (let r = minR; r <= maxR; r++) {
+      for (let c = minC; c <= maxC; c++) {
+        coords.push(`${r}:${c}`);
+      }
+    }
+    return coords;
+  };
+
+  const handleCopySelection = useCallback(() => {
+    if (selectedCells.length === 0) {
+      setFeedback({ type: 'error', text: 'Select one or more desks/rooms first to copy.' });
+      return;
+    }
+    let minR = Infinity;
+    let minC = Infinity;
+    let maxR = -1;
+    let maxC = -1;
+    for (const c of selectedCells) {
+      minR = Math.min(minR, c.row);
+      minC = Math.min(minC, c.col);
+      maxR = Math.max(maxR, c.row + (c.rowSpan || 1) - 1);
+      maxC = Math.max(maxC, c.col + (c.colSpan || 1) - 1);
+    }
+    const items = selectedCells.map((c) => {
+      const { id: _ignore, ...rest } = c;
+      return {
+        ...rest,
+        relRow: c.row - minR,
+        relCol: c.col - minC,
+      };
+    });
+    const srcLabel = activeFloor ? `${activeBuilding?.name || ''} · ${activeFloor.name}` : 'Floor';
+    setClipboard({
+      cells: items,
+      width: maxC - minC + 1,
+      height: maxR - minR + 1,
+      sourceLabel: srcLabel,
+    });
+    setFeedback({
+      type: 'success',
+      text: `Copied ${items.length} cell${items.length === 1 ? '' : 's'} from ${srcLabel}. Click any destination cell and press Paste (Ctrl+V).`,
+    });
+  }, [selectedCells, activeFloor, activeBuilding]);
+
+  const handlePasteAtAnchor = useCallback(
+    (explicitRow?: number, explicitCol?: number) => {
+      if (!canManage || !clipboard || clipboard.cells.length === 0) return;
+      const baseRow = explicitRow ?? selectionAnchor?.row ?? hoverCoord?.row ?? 0;
+      const baseCol = explicitCol ?? selectionAnchor?.col ?? hoverCoord?.col ?? 0;
+
+      // Auto-expand grid if needed up to 150x150
+      const requiredRows = Math.min(150, Math.max(draftRows, baseRow + clipboard.height));
+      const requiredCols = Math.min(150, Math.max(draftCols, baseCol + clipboard.width));
+
+      pushHistory();
+      const nextOccupied = new Set<string>(occupiedMap.keys());
+      const workingCells = [...draftCells];
+      const pastedIds: string[] = [];
+      const pastedCoords: string[] = [];
+      let skipped = 0;
+
+      for (let i = 0; i < clipboard.cells.length; i++) {
+        const item = clipboard.cells[i];
+        const targetR = baseRow + item.relRow;
+        const targetC = baseCol + item.relCol;
+        const rSpan = Math.max(1, item.rowSpan || 1);
+        const cSpan = Math.max(1, item.colSpan || 1);
+
+        if (targetR < 0 || targetC < 0 || targetR + rSpan > requiredRows || targetC + cSpan > requiredCols) {
+          skipped += 1;
+          continue;
+        }
+        let collides = false;
+        for (let r = targetR; r < targetR + rSpan; r++) {
+          for (let c = targetC; c < targetC + cSpan; c++) {
+            if (nextOccupied.has(`${r}:${c}`)) {
+              collides = true;
+              break;
+            }
+          }
+          if (collides) break;
+        }
+        if (collides) {
+          skipped += 1;
+          continue;
+        }
+
+        const newId = `cell-paste-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 5)}`;
+        const { relRow: _rr, relCol: _rc, ...rest } = item;
+        const nextCell: SeatingCell = {
+          ...rest,
+          id: newId,
+          row: targetR,
+          col: targetC,
+          rowSpan: rSpan,
+          colSpan: cSpan,
+          ...(item.kind === 'seat'
+            ? {
+                seatCode: generateNextSeatCode(workingCells, activeFloor),
+                ...(pasteKeepEmpty ? { assignedUserId: undefined, assignedUserName: undefined } : {}),
+              }
+            : {}),
+        };
+        workingCells.push(nextCell);
+        pastedIds.push(newId);
+        for (let r = targetR; r < targetR + rSpan; r++) {
+          for (let c = targetC; c < targetC + cSpan; c++) {
+            nextOccupied.add(`${r}:${c}`);
+            pastedCoords.push(`${r}:${c}`);
+          }
+        }
+      }
+
+      if (pastedIds.length === 0) {
+        setFeedback({
+          type: 'error',
+          text: 'Could not paste here because target cells are occupied or out of grid bounds. Click an empty space and try Paste again.',
+        });
+        return;
+      }
+
+      if (requiredRows !== draftRows) setDraftRows(requiredRows);
+      if (requiredCols !== draftCols) setDraftCols(requiredCols);
+      setDraftCells(workingCells);
+      setSelectedCoords(pastedCoords);
+      setSelectedCellId(pastedIds.length === 1 ? pastedIds[0] : null);
+      setSelectionAnchor({ row: baseRow, col: baseCol });
+      setHasUnsavedChanges(true);
+      setFeedback({
+        type: 'success',
+        text: `Pasted ${pastedIds.length} cell${pastedIds.length === 1 ? '' : 's'} at R${baseRow + 1}, C${baseCol + 1}${
+          skipped > 0 ? ` (${skipped} skipped due to overlap)` : ''
+        }.`,
+      });
+    },
+    [canManage, clipboard, selectionAnchor, hoverCoord, draftRows, draftCols, draftCells, occupiedMap, activeFloor, pasteKeepEmpty, pushHistory]
+  );
+
+  // Mass Update Handlers
+  const handleMassMarkEmpty = () => {
+    const targetSeats = selectedCells.filter((c) => c.kind === 'seat');
+    if (targetSeats.length === 0) {
+      setFeedback({ type: 'error', text: 'No desks selected to mark empty.' });
+      return;
+    }
+    const idSet = new Set(targetSeats.map((c) => c.id));
+    pushHistory();
+    setDraftCells((prev) =>
+      prev.map((c) => (idSet.has(c.id) ? { ...c, assignedUserId: undefined, assignedUserName: undefined } : c))
+    );
+    setHasUnsavedChanges(true);
+    setFeedback({
+      type: 'success',
+      text: `Marked ${targetSeats.length} selected desk${targetSeats.length === 1 ? '' : 's'} as Empty.`,
+    });
+  };
+
+  const handleMassDeleteSelected = useCallback(() => {
+    if (!canManage || selectedCells.length === 0) return;
+    const idSet = new Set(selectedCells.map((c) => c.id));
+    pushHistory();
+    setDraftCells((prev) => prev.filter((c) => !idSet.has(c.id)));
+    clearSelection();
+    setHasUnsavedChanges(true);
+    setFeedback({
+      type: 'success',
+      text: `Removed ${idSet.size} selected cell${idSet.size === 1 ? '' : 's'} from canvas.`,
+    });
+  }, [canManage, selectedCells, pushHistory, clearSelection]);
+
+  const handleMassApplyDeskNumbers = () => {
+    const existingSeats = selectedCells.filter((c) => c.kind === 'seat');
+    const emptyTargets = massIncludeEmptySlots ? selectedEmptyCoords : [];
+    if (existingSeats.length === 0 && emptyTargets.length === 0) {
+      setFeedback({
+        type: 'error',
+        text: 'Select desks (or empty grid cells with "Create empty desks in blank slots" checked) to assign custom desk numbers.',
+      });
+      return;
+    }
+
+    type TargetItem =
+      | { isNew: false; cell: SeatingCell; row: number; col: number }
+      | { isNew: true; row: number; col: number };
+
+    const items: TargetItem[] = [
+      ...existingSeats.map((cell) => ({ isNew: false as const, cell, row: cell.row, col: cell.col })),
+      ...emptyTargets.map((pt) => ({ isNew: true as const, row: pt.row, col: pt.col })),
+    ];
+
+    items.sort((a, b) =>
+      massDeskDirection === 'row'
+        ? a.row !== b.row
+          ? a.row - b.row
+          : a.col - b.col
+        : a.col !== b.col
+        ? a.col - b.col
+        : a.row - b.row
+    );
+
+    const startNum = Math.max(0, Math.floor(Number(massDeskStart) || 1));
+    const padLen = Math.max(1, Math.min(5, Math.floor(Number(massDeskPad) || 2)));
+    const prefix = massDeskPrefix;
+
+    const updatedCodeById = new Map<string, string>();
+    const createdSeats: SeatingCell[] = [];
+
+    items.forEach((item, idx) => {
+      const code = `${prefix}${String(startNum + idx).padStart(padLen, '0')}`;
+      if (!item.isNew) {
+        updatedCodeById.set(item.cell.id, code);
+      } else {
+        createdSeats.push({
+          id: `cell-mass-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+          row: item.row,
+          col: item.col,
+          rowSpan: 1,
+          colSpan: 1,
+          kind: 'seat',
+          seatCode: code,
+        });
+      }
+    });
+
+    pushHistory();
+    setDraftCells((prev) => [
+      ...prev.map((c) => (updatedCodeById.has(c.id) ? { ...c, seatCode: updatedCodeById.get(c.id)! } : c)),
+      ...createdSeats,
+    ]);
+    setHasUnsavedChanges(true);
+    const firstCode = `${prefix}${String(startNum).padStart(padLen, '0')}`;
+    const lastCode = `${prefix}${String(startNum + items.length - 1).padStart(padLen, '0')}`;
+    setFeedback({
+      type: 'success',
+      text: `Applied custom desk numbers ${firstCode} → ${lastCode} across ${items.length} desk${items.length === 1 ? '' : 's'}${
+        createdSeats.length > 0 ? ` (created ${createdSeats.length} new empty desks)` : ''
+      }.`,
+    });
+  };
+
+  const handleMassFillOrConvert = (mergeIntoSingleRoom: boolean) => {
+    if (selectedCoords.length === 0 && selectedCells.length === 0) return;
+
+    const allCoords = selectedCoords.length > 0
+      ? selectedCoords
+      : selectedCells.flatMap((c) => getRectCoords(c.row, c.col, c.row + (c.rowSpan || 1) - 1, c.col + (c.colSpan || 1) - 1));
+
+    const parsed = allCoords
+      .map((k) => {
+        const [r, c] = k.split(':').map(Number);
+        return { row: r, col: c };
+      })
+      .filter((p) => Number.isInteger(p.row) && Number.isInteger(p.col));
+    if (parsed.length === 0) return;
+
+    pushHistory();
+    const meta = ZONE_META[massZoneKind];
+
+    if (mergeIntoSingleRoom && massZoneKind !== 'seat') {
+      const minR = Math.min(...parsed.map((p) => p.row));
+      const maxR = Math.max(...parsed.map((p) => p.row));
+      const minC = Math.min(...parsed.map((p) => p.col));
+      const maxC = Math.max(...parsed.map((p) => p.col));
+      const rSpan = maxR - minR + 1;
+      const cSpan = maxC - minC + 1;
+
+      // Remove any cells overlapping the bounding box
+      const remaining = draftCells.filter((c) => {
+        const cEndR = c.row + (c.rowSpan || 1) - 1;
+        const cEndC = c.col + (c.colSpan || 1) - 1;
+        return cEndR < minR || c.row > maxR || cEndC < minC || c.col > maxC;
+      });
+
+      const mergedCell: SeatingCell = {
+        id: `cell-zone-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        row: minR,
+        col: minC,
+        rowSpan: rSpan,
+        colSpan: cSpan,
+        kind: massZoneKind,
+        label: massZoneLabel.trim() || meta.label,
+        ...(massZoneKind === 'custom_zone' ? { customColor: massZoneColor } : {}),
+      };
+      setDraftCells([...remaining, mergedCell]);
+      setSelectedCellId(mergedCell.id);
+      setSelectedCoords(getRectCoords(minR, minC, maxR, maxC));
+      setHasUnsavedChanges(true);
+      setFeedback({
+        type: 'success',
+        text: `Merged ${rSpan}×${cSpan} block into "${mergedCell.label}".`,
+      });
+      return;
+    }
+
+    // Per-cell fill/convert across every selected coordinate
+    const removeIds = new Set(selectedCells.map((c) => c.id));
+    const working = draftCells.filter((c) => !removeIds.has(c.id));
+    const nextCells: SeatingCell[] = [...working];
+    const startNum = Math.max(0, Math.floor(Number(massDeskStart) || 1));
+    const padLen = Math.max(1, Math.min(5, Math.floor(Number(massDeskPad) || 2)));
+
+    const sortedPts = [...parsed].sort((a, b) =>
+      massDeskDirection === 'row'
+        ? a.row !== b.row
+          ? a.row - b.row
+          : a.col - b.col
+        : a.col !== b.col
+        ? a.col - b.col
+        : a.row - b.row
+    );
+
+    sortedPts.forEach((pt, idx) => {
+      if (massZoneKind === 'seat') {
+        nextCells.push({
+          id: `cell-fill-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+          row: pt.row,
+          col: pt.col,
+          rowSpan: 1,
+          colSpan: 1,
+          kind: 'seat',
+          seatCode: `${massDeskPrefix}${String(startNum + idx).padStart(padLen, '0')}`,
+        });
+      } else {
+        nextCells.push({
+          id: `cell-fill-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+          row: pt.row,
+          col: pt.col,
+          rowSpan: 1,
+          colSpan: 1,
+          kind: massZoneKind,
+          label: massZoneLabel.trim() || meta.label,
+          ...(massZoneKind === 'custom_zone' ? { customColor: massZoneColor } : {}),
+        });
+      }
+    });
+
+    setDraftCells(nextCells);
+    setHasUnsavedChanges(true);
+    setFeedback({
+      type: 'success',
+      text: `Updated ${sortedPts.length} cell${sortedPts.length === 1 ? '' : 's'} as ${meta.label}.`,
+    });
+  };
+
+  const handleSelectQuickGroup = (group: 'all_seats' | 'empty_seats' | 'occupied_seats' | 'all') => {
+    const matched = draftCells.filter((c) => {
+      if (group === 'all') return true;
+      if (c.kind !== 'seat') return false;
+      const isOcc = Boolean(c.assignedUserId || c.assignedUserName);
+      if (group === 'all_seats') return true;
+      if (group === 'empty_seats') return !isOcc;
+      return isOcc;
+    });
+    const coords = matched.map((c) => `${c.row}:${c.col}`);
+    setSelectedCoords(coords);
+    setSelectedCellId(matched.length === 1 ? matched[0].id : null);
+    if (matched.length > 0) {
+      setSelectionAnchor({ row: matched[0].row, col: matched[0].col });
+    }
+    setFeedback({
+      type: 'success',
+      text: `Selected ${matched.length} ${
+        group === 'empty_seats' ? 'empty desk' : group === 'occupied_seats' ? 'occupied desk' : group === 'all_seats' ? 'desk' : 'cell'
+      }${matched.length === 1 ? '' : 's'}.`,
+    });
+  };
+
+  // Keyboard shortcuts for Floor Layout Designer
+  useEffect(() => {
+    if (!canManage || !activeFloor) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase() || '';
+      const isTyping = tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable;
+      if (isTyping) return;
+
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === 'c' && selectedCells.length > 0) {
+        e.preventDefault();
+        handleCopySelection();
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 'v' && designMode && clipboard) {
+        e.preventDefault();
+        handlePasteAtAnchor();
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 'z' && designMode) {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 'y' && designMode) {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && designMode && selectedCells.length > 0) {
+        e.preventDefault();
+        handleMassDeleteSelected();
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (selectedCoords.length > 0 || selectedCellId) {
+          clearSelection();
+        } else if (isFullScreen) {
+          setIsFullScreen(false);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    canManage,
+    activeFloor,
+    designMode,
+    selectedCells.length,
+    selectedCoords.length,
+    selectedCellId,
+    clipboard,
+    isFullScreen,
+    handleCopySelection,
+    handlePasteAtAnchor,
+    handleUndo,
+    handleRedo,
+    handleMassDeleteSelected,
+    clearSelection,
+  ]);
+
+  const handleEmptyGridCellClick = (row: number, col: number, e?: React.MouseEvent) => {
     if (!designMode || !canManage) return;
-    if (activeTool === 'select' || activeTool === 'erase') {
-      setSelectedCellId(null);
+    const coordKey = `${row}:${col}`;
+
+    if (activeTool === 'select') {
+      if (e?.shiftKey && selectionAnchor) {
+        const range = getRectCoords(selectionAnchor.row, selectionAnchor.col, row, col);
+        setSelectedCoords(range);
+        setSelectedCellId(null);
+      } else if (e?.ctrlKey || e?.metaKey) {
+        setSelectedCoords((prev) =>
+          prev.includes(coordKey) ? prev.filter((k) => k !== coordKey) : [...prev, coordKey]
+        );
+        setSelectedCellId(null);
+        setSelectionAnchor({ row, col });
+      } else {
+        setSelectedCoords([coordKey]);
+        setSelectedCellId(null);
+        setSelectionAnchor({ row, col });
+      }
+      return;
+    }
+
+    if (activeTool === 'erase') {
+      clearSelection();
       return;
     }
 
     const meta = ZONE_META[activeTool];
-    // Try default span first, fall back to 1x1 if default span doesn't fit
     let rSpan = meta.defaultRowSpan;
     let cSpan = meta.defaultColSpan;
     if (!canPlaceRect(row, col, rSpan, cSpan)) {
@@ -599,6 +1217,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
       if (!canPlaceRect(row, col, 1, 1)) return;
     }
 
+    pushHistory();
     const newCell: SeatingCell = {
       id: `cell-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       row,
@@ -613,17 +1232,48 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
 
     setDraftCells((prev) => [...prev, newCell]);
     setSelectedCellId(newCell.id);
+    setSelectedCoords([coordKey]);
+    setSelectionAnchor({ row, col });
     setHasUnsavedChanges(true);
   };
 
-  const handleOccupiedCellClick = (cell: SeatingCell) => {
+  const handleOccupiedCellClick = (cell: SeatingCell, e?: React.MouseEvent) => {
     if (designMode && canManage && activeTool === 'erase') {
+      pushHistory();
       setDraftCells((prev) => prev.filter((c) => c.id !== cell.id));
       if (selectedCellId === cell.id) setSelectedCellId(null);
+      setSelectedCoords((prev) => prev.filter((k) => occupiedMap.get(k)?.id !== cell.id));
       setHasUnsavedChanges(true);
       return;
     }
+
+    const coordKey = `${cell.row}:${cell.col}`;
+    if (designMode && canManage && activeTool === 'select') {
+      if (e?.shiftKey && selectionAnchor) {
+        const range = getRectCoords(selectionAnchor.row, selectionAnchor.col, cell.row, cell.col);
+        setSelectedCoords(range);
+        setSelectedCellId(null);
+        return;
+      }
+      if (e?.ctrlKey || e?.metaKey) {
+        const already = selectedCellIdSet.has(cell.id);
+        if (already) {
+          const nextCoords = selectedCoords.filter((k) => occupiedMap.get(k)?.id !== cell.id);
+          setSelectedCoords(nextCoords);
+          if (selectedCellId === cell.id) setSelectedCellId(null);
+        } else {
+          const nextCoords = Array.from(new Set([...selectedCoords, coordKey]));
+          setSelectedCoords(nextCoords);
+          setSelectedCellId(nextCoords.length === 1 ? cell.id : null);
+        }
+        setSelectionAnchor({ row: cell.row, col: cell.col });
+        return;
+      }
+    }
+
     setSelectedCellId(cell.id);
+    setSelectedCoords([coordKey]);
+    setSelectionAnchor({ row: cell.row, col: cell.col });
   };
 
   const updateSelectedCell = (patch: Partial<SeatingCell>) => {
@@ -640,6 +1290,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
       });
       return;
     }
+    pushHistory();
     setDraftCells((prev) =>
       prev.map((c) => (c.id === selectedCell.id ? { ...c, ...patch, rowSpan: nextRowSpan, colSpan: nextColSpan } : c))
     );
@@ -648,8 +1299,9 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
 
   const deleteSelectedCell = () => {
     if (!selectedCell) return;
+    pushHistory();
     setDraftCells((prev) => prev.filter((c) => c.id !== selectedCell.id));
-    setSelectedCellId(null);
+    clearSelection();
     setHasUnsavedChanges(true);
   };
 
@@ -797,6 +1449,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
         setBuildings((prev) => prev.map((b) => (b.id === updated.id ? updated : b)));
         setFeedback({ type: 'success', text: `Updated building "${updated.name}".` });
       } else {
+        const isCustomTpl = bldgPreset.startsWith('tpl:');
         const created = await api.createSeatingBuilding({
           organizationId: effectiveOrgId || organizations[0]?.id || '',
           name: bldgName.trim(),
@@ -804,7 +1457,8 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
           totalCapacity: Math.max(1, Number(bldgTotalCap) || bldgFloorCount * bldgPerFloorCap),
           initialFloorCount: Math.max(1, Math.min(30, Number(bldgFloorCount) || 1)),
           defaultFloorCapacity: Math.max(1, Number(bldgPerFloorCap) || 100),
-          layoutPreset: bldgPreset,
+          layoutPreset: isCustomTpl ? 'blank' : (bldgPreset as 'office_template' | 'desk_rows' | 'blank'),
+          templateId: isCustomTpl ? bldgPreset.slice(4) : undefined,
           notes: bldgNotes.trim() || undefined,
         });
         setBuildings((prev) => [...prev, created]);
@@ -865,13 +1519,15 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
         setBuildings((prev) => prev.map((b) => (b.id === res.building.id ? res.building : b)));
         setFeedback({ type: 'success', text: `Updated ${res.floor.name}.` });
       } else {
+        const isCustomTpl = flrPreset.startsWith('tpl:');
         const res = await api.addSeatingFloor(activeBuilding.id, {
           name: flrName.trim(),
           levelNumber: Number(flrLevel) || 1,
           seatingCapacity: Math.max(1, Number(flrCapacity) || 100),
           rows: Math.max(4, Math.min(150, Number(flrRows) || 12)),
           cols: Math.max(4, Math.min(150, Number(flrCols) || 13)),
-          layoutPreset: flrPreset,
+          layoutPreset: isCustomTpl ? 'blank' : (flrPreset as 'office_template' | 'desk_rows' | 'blank'),
+          templateId: isCustomTpl ? flrPreset.slice(4) : undefined,
         });
         setBuildings((prev) => prev.map((b) => (b.id === res.building.id ? res.building : b)));
         setSelectedFloorId(res.floor.id);
@@ -880,6 +1536,168 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
       setShowFloorModal(false);
     } catch (err: any) {
       setFeedback({ type: 'error', text: err?.message || 'Failed to save floor.' });
+    } finally {
+      setSubmittingModal(false);
+    }
+  };
+
+  // Custom Floor Templates Handlers
+  const openSaveTemplateModal = () => {
+    if (!activeFloor) return;
+    setTplName(`${activeBuilding?.name || 'Office'} — ${activeFloor.name} Template`);
+    setTplDescription(`${draftRows}×${draftCols} grid with ${floorStats.placedSeats} desks`);
+    setShowSaveTemplateModal(true);
+  };
+
+  const handleSaveCustomTemplate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!tplName.trim()) return;
+    setSubmittingModal(true);
+    setFeedback(null);
+    try {
+      const created = await api.createSeatingTemplate({
+        organizationId: effectiveOrgId || undefined,
+        name: tplName.trim(),
+        description: tplDescription.trim() || undefined,
+        rows: draftRows,
+        cols: draftCols,
+        cells: draftCells.map((c) => ({
+          ...c,
+          assignedUserId: undefined,
+          assignedUserName: undefined,
+        })),
+      });
+      setTemplates((prev) => [created, ...prev]);
+      setShowSaveTemplateModal(false);
+      setFeedback({
+        type: 'success',
+        text: `Saved custom template "${created.name}" (${created.rows}×${created.cols}, ${
+          created.cells.filter((c) => c.kind === 'seat').length
+        } desks).`,
+      });
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Failed to save custom template.' });
+    } finally {
+      setSubmittingModal(false);
+    }
+  };
+
+  const handleApplyCustomTemplateToCurrentFloor = (tpl: SeatingFloorTemplate) => {
+    if (!activeFloor) return;
+    pushHistory();
+    const prefix = `F${activeFloor.levelNumber || 1}`;
+    const clonedCells: SeatingCell[] = tpl.cells.map((c, idx) => ({
+      ...c,
+      id: `cell-tpl-${Date.now()}-${idx}`,
+      seatCode: c.kind === 'seat' && c.seatCode ? c.seatCode.replace(/^F\d+/i, prefix) : c.seatCode,
+      assignedUserId: undefined,
+      assignedUserName: undefined,
+    }));
+    setDraftRows(Math.max(4, Math.min(150, tpl.rows || 12)));
+    setDraftCols(Math.max(4, Math.min(150, tpl.cols || 13)));
+    setDraftCells(clonedCells);
+    clearSelection();
+    setHasUnsavedChanges(true);
+    setDesignMode(true);
+    setShowTemplatesModal(false);
+    setFeedback({
+      type: 'success',
+      text: `Applied template "${tpl.name}" to ${activeFloor.name}. Click Save Floor Plan to persist.`,
+    });
+  };
+
+  const handleDeleteCustomTemplate = async (tpl: SeatingFloorTemplate) => {
+    try {
+      await api.deleteSeatingTemplate(tpl.id);
+      setTemplates((prev) => prev.filter((t) => t.id !== tpl.id));
+      setFeedback({ type: 'success', text: `Deleted custom template "${tpl.name}".` });
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Failed to delete template.' });
+    }
+  };
+
+  // Copy Floor -> Floor (e.g. Floor 1 -> Floor 2, Floor 3, Floor 4)
+  const openCopyFloorModal = () => {
+    if (!activeBuilding || !activeFloor) return;
+    const srcKey = `${activeBuilding.id}::${activeFloor.id}`;
+    setCopySourceKey(srcKey);
+    const otherFloorInSameBldg = activeBuilding.floors.find((f) => f.id !== activeFloor.id);
+    setCopyTargetKeys(otherFloorInSameBldg ? [`${activeBuilding.id}::${otherFloorInSameBldg.id}`] : []);
+    setCopyClearUsers(true);
+    setCopyAutoPrefix(true);
+    setCopyGridDims(true);
+    setShowCopyFloorModal(true);
+  };
+
+  const handleExecuteCopyFloorToFloor = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!copySourceKey || copyTargetKeys.length === 0) return;
+    const [srcBldgId, srcFloorId] = copySourceKey.split('::');
+    const srcBuilding = orgBuildings.find((b) => b.id === srcBldgId);
+    const srcFloor = srcBuilding?.floors.find((f) => f.id === srcFloorId);
+    if (!srcBuilding || !srcFloor) return;
+
+    // If copying from the currently active floor, use live draftCells/draftRows/draftCols so unsaved edits are included!
+    const isCopyingActiveFloor = activeBuilding?.id === srcBldgId && activeFloor?.id === srcFloorId;
+    const sourceRows = isCopyingActiveFloor ? draftRows : srcFloor.rows;
+    const sourceCols = isCopyingActiveFloor ? draftCols : srcFloor.cols;
+    const sourceCells = isCopyingActiveFloor ? draftCells : srcFloor.cells;
+
+    setSubmittingModal(true);
+    setFeedback(null);
+    try {
+      const updatedNames: string[] = [];
+      let latestBuildings = [...buildings];
+
+      for (const targetKey of copyTargetKeys) {
+        if (targetKey === copySourceKey) continue;
+        const [tgtBldgId, tgtFloorId] = targetKey.split('::');
+        const tgtBuilding = latestBuildings.find((b) => b.id === tgtBldgId);
+        const tgtFloor = tgtBuilding?.floors.find((f) => f.id === tgtFloorId);
+        if (!tgtBuilding || !tgtFloor) continue;
+
+        const tgtPrefix = `F${tgtFloor.levelNumber || 1}`;
+        const clonedCells: SeatingCell[] = sourceCells.map((c, idx) => ({
+          ...c,
+          id: `cell-copy-${tgtFloor.id}-${Date.now()}-${idx}`,
+          seatCode:
+            copyAutoPrefix && c.kind === 'seat' && c.seatCode
+              ? c.seatCode.replace(/^F\d+/i, tgtPrefix)
+              : c.seatCode,
+          ...(copyClearUsers ? { assignedUserId: undefined, assignedUserName: undefined } : {}),
+        }));
+
+        const res = await api.updateSeatingFloor(tgtBuilding.id, tgtFloor.id, {
+          ...(copyGridDims ? { rows: sourceRows, cols: sourceCols } : {}),
+          cells: clonedCells,
+          syncAssetLocations: false,
+        });
+        latestBuildings = latestBuildings.map((b) => (b.id === res.building.id ? res.building : b));
+        updatedNames.push(
+          tgtBuilding.id === srcBuilding.id ? tgtFloor.name : `${tgtBuilding.name} · ${tgtFloor.name}`
+        );
+
+        // If target happens to be the currently viewed floor, hydrate draft immediately
+        if (activeBuilding?.id === tgtBuilding.id && activeFloor?.id === tgtFloor.id) {
+          if (copyGridDims) {
+            setDraftRows(sourceRows);
+            setDraftCols(sourceCols);
+          }
+          setDraftCells(res.floor.cells);
+          setHasUnsavedChanges(false);
+        }
+      }
+
+      setBuildings(latestBuildings);
+      setShowCopyFloorModal(false);
+      setFeedback({
+        type: 'success',
+        text: `Copied ${srcFloor.name} layout template to ${updatedNames.join(', ')}${
+          copyClearUsers ? ' (desks set to Empty)' : ''
+        }.`,
+      });
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Failed to copy floor layout.' });
     } finally {
       setSubmittingModal(false);
     }
@@ -1459,14 +2277,110 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
     setHasUnsavedChanges(true);
   };
 
-  const handleCanvasBackgroundClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!designMode || !canManage) return;
+  const getCoordFromMouseEvent = (e: React.MouseEvent<HTMLDivElement>): { row: number; col: number } | null => {
     const rect = e.currentTarget.getBoundingClientRect();
     const col = Math.floor((e.clientX - rect.left) / cellW);
     const row = Math.floor((e.clientY - rect.top) / cellH);
-    if (row < 0 || row >= draftRows || col < 0 || col >= draftCols) return;
-    if (occupiedMap.has(`${row}:${col}`)) return;
-    handleEmptyGridCellClick(row, col);
+    if (row < 0 || row >= draftRows || col < 0 || col >= draftCols) return null;
+    return { row, col };
+  };
+
+  const paintOrEraseAtCoord = (row: number, col: number) => {
+    const key = `${row}:${col}`;
+    if (paintedCoordsRef.current.has(key)) return;
+    paintedCoordsRef.current.add(key);
+
+    if (activeTool === 'erase') {
+      const target = occupiedMap.get(key);
+      if (target) {
+        setDraftCells((prev) => prev.filter((c) => c.id !== target.id));
+        setHasUnsavedChanges(true);
+      }
+      return;
+    }
+
+    if (activeTool === 'seat' || activeTool === 'wall') {
+      if (occupiedMap.has(key)) return;
+      setDraftCells((prev) => {
+        // Double-check against latest state during rapid drag
+        const occupied = prev.some(
+          (c) =>
+            row >= c.row &&
+            row < c.row + (c.rowSpan || 1) &&
+            col >= c.col &&
+            col < c.col + (c.colSpan || 1)
+        );
+        if (occupied) return prev;
+        const nextCell: SeatingCell = {
+          id: `cell-drag-${Date.now()}-${row}-${col}-${Math.random().toString(36).slice(2, 5)}`,
+          row,
+          col,
+          rowSpan: 1,
+          colSpan: 1,
+          kind: activeTool,
+          ...(activeTool === 'seat'
+            ? { seatCode: generateNextSeatCode(prev, activeFloor) }
+            : { label: ZONE_META[activeTool].label }),
+        };
+        return [...prev, nextCell];
+      });
+      setHasUnsavedChanges(true);
+    }
+  };
+
+  const handleCanvasMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!designMode || !canManage || e.button !== 0) return;
+    const coord = getCoordFromMouseEvent(e);
+    if (!coord) return;
+
+    if (activeTool === 'select') {
+      setDragBox({
+        startRow: coord.row,
+        startCol: coord.col,
+        endRow: coord.row,
+        endCol: coord.col,
+        additive: e.ctrlKey || e.metaKey,
+      });
+      return;
+    }
+
+    if (activeTool === 'seat' || activeTool === 'wall' || activeTool === 'erase') {
+      pushHistory();
+      isPaintingRef.current = true;
+      paintedCoordsRef.current = new Set();
+      paintOrEraseAtCoord(coord.row, coord.col);
+      skipNextClickRef.current = true;
+    }
+  };
+
+  const handleCanvasMouseUp = () => {
+    if (isPaintingRef.current) {
+      isPaintingRef.current = false;
+      paintedCoordsRef.current.clear();
+    }
+    if (dragBox) {
+      const moved = dragBox.startRow !== dragBox.endRow || dragBox.startCol !== dragBox.endCol;
+      if (moved) {
+        const range = getRectCoords(dragBox.startRow, dragBox.startCol, dragBox.endRow, dragBox.endCol);
+        setSelectedCoords((prev) => (dragBox.additive ? Array.from(new Set([...prev, ...range])) : range));
+        setSelectedCellId(null);
+        setSelectionAnchor({ row: Math.min(dragBox.startRow, dragBox.endRow), col: Math.min(dragBox.startCol, dragBox.endCol) });
+        skipNextClickRef.current = true;
+      }
+      setDragBox(null);
+    }
+  };
+
+  const handleCanvasBackgroundClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (skipNextClickRef.current) {
+      skipNextClickRef.current = false;
+      return;
+    }
+    if (!designMode || !canManage) return;
+    const coord = getCoordFromMouseEvent(e);
+    if (!coord) return;
+    if (occupiedMap.has(`${coord.row}:${coord.col}`)) return;
+    handleEmptyGridCellClick(coord.row, coord.col, e);
   };
 
   const handleCanvasMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -1474,15 +2388,20 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
       if (hoverCoord) setHoverCoord(null);
       return;
     }
-    const rect = e.currentTarget.getBoundingClientRect();
-    const col = Math.floor((e.clientX - rect.left) / cellW);
-    const row = Math.floor((e.clientY - rect.top) / cellH);
-    if (row < 0 || row >= draftRows || col < 0 || col >= draftCols) {
+    const coord = getCoordFromMouseEvent(e);
+    if (!coord) {
       if (hoverCoord) setHoverCoord(null);
       return;
     }
-    if (!hoverCoord || hoverCoord.row !== row || hoverCoord.col !== col) {
-      setHoverCoord({ row, col });
+    if (!hoverCoord || hoverCoord.row !== coord.row || hoverCoord.col !== coord.col) {
+      setHoverCoord(coord);
+    }
+    if (dragBox) {
+      if (dragBox.endRow !== coord.row || dragBox.endCol !== coord.col) {
+        setDragBox((prev) => (prev ? { ...prev, endRow: coord.row, endCol: coord.col } : null));
+      }
+    } else if (isPaintingRef.current) {
+      paintOrEraseAtCoord(coord.row, coord.col);
     }
   };
 
@@ -1499,11 +2418,17 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
   }
 
   return (
-    <div className="space-y-4">
+    <div
+      className={
+        isFullScreen
+          ? 'fixed inset-0 z-50 bg-slate-50 dark:bg-slate-950 flex flex-col overflow-hidden p-3 sm:p-4 gap-2.5'
+          : 'space-y-4'
+      }
+    >
       {/* Feedback Banner */}
       {feedback && (
         <div
-          className={`px-4 py-2.5 rounded-xl border text-xs font-medium flex items-center justify-between gap-2 ${
+          className={`shrink-0 px-4 py-2 rounded-xl border text-xs font-medium flex items-center justify-between gap-2 ${
             feedback.type === 'success'
               ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700/60 text-emerald-900 dark:text-emerald-200'
               : 'bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-700/60 text-rose-900 dark:text-rose-200'
@@ -1521,7 +2446,90 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
         </div>
       )}
 
+      {/* Compact Full-Screen Header Bar */}
+      {isFullScreen && activeBuilding && activeFloor && (
+        <div className="shrink-0 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 shadow-xs">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+              <Building2 className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+              {activeBuilding.name}
+            </span>
+            <span className="text-slate-300 dark:text-slate-700">/</span>
+            <div className="flex items-center gap-1 flex-wrap">
+              {activeBuilding.floors
+                .slice()
+                .sort((a, b) => (a.levelNumber || 0) - (b.levelNumber || 0))
+                .map((flr) => {
+                  const active = flr.id === activeFloor.id;
+                  return (
+                    <button
+                      key={flr.id}
+                      type="button"
+                      onClick={() => setSelectedFloorId(flr.id)}
+                      className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer transition-colors ${
+                        active
+                          ? 'bg-cyan-600 text-white font-semibold'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      {flr.name}
+                    </button>
+                  );
+                })}
+              <button
+                type="button"
+                onClick={openAddFloorModal}
+                className="px-2 py-1 rounded-md text-xs font-semibold text-cyan-700 dark:text-cyan-400 border border-dashed border-cyan-400 dark:border-cyan-700 hover:bg-cyan-50 dark:hover:bg-cyan-950/40 cursor-pointer flex items-center gap-1"
+              >
+                <Plus className="w-3 h-3" /> Floor
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <button
+              type="button"
+              onClick={openCopyFloorModal}
+              className="flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              title="Copy floor layout template to another floor"
+            >
+              <ArrowRightLeft className="w-3.5 h-3.5" /> Copy Floor
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowTemplatesModal(true)}
+              className="flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <FolderOpen className="w-3.5 h-3.5" /> Templates{templates.length > 0 ? ` (${templates.length})` : ''}
+            </button>
+            <button
+              type="button"
+              onClick={handlePrintFloorSchema}
+              className="flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <Printer className="w-3.5 h-3.5" /> Print
+            </button>
+            <button
+              type="button"
+              onClick={handleExportFloorSchemaCsv}
+              className="flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" /> CSV
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsFullScreen(false)}
+              className="flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 cursor-pointer"
+              title="Exit Full Screen (Esc)"
+            >
+              <Minimize2 className="w-3.5 h-3.5" /> Exit Full Screen
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Hierarchy Navigation Bar: Organization -> Building -> Floor */}
+      {!isFullScreen && (
       <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3.5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-3">
@@ -1744,6 +2752,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
           </div>
         )}
       </div>
+      )}
 
       {/* Empty State if Organization has no Buildings */}
       {!loading && orgBuildings.length === 0 && (
@@ -1773,6 +2782,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
       {activeBuilding && activeFloor && (
         <>
           {/* Controls, Search, Live Metrics, and View Mode Bar */}
+          {!isFullScreen && (
           <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 px-4 py-3 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
             {/* Search & Live Stats */}
             <div className="flex flex-wrap items-center gap-3 flex-1">
@@ -1828,7 +2838,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
               </div>
             </div>
 
-            {/* Segmented View Switcher & Design Mode */}
+            {/* Segmented View Switcher, Templates, Copy Floor & Full-Screen Designer */}
             <div className="flex items-center gap-2 flex-wrap">
               <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-950 rounded-lg border border-slate-200 dark:border-slate-800">
                 <button
@@ -1867,41 +2877,100 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
               </div>
 
               {canManage && viewMode !== 'table' && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDesignMode((prev) => !prev);
-                    setActiveTool('select');
-                  }}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
-                    designMode
-                      ? 'bg-amber-500 text-slate-950 border-amber-600'
-                      : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:border-cyan-500'
-                  }`}
-                >
-                  <Grid3X3 className="w-3.5 h-3.5" />
-                  {designMode ? 'Exit Designer' : 'Design Floor Layout'}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={openCopyFloorModal}
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-cyan-500 cursor-pointer whitespace-nowrap"
+                    title="Copy one floor layout template to another floor (e.g. Floor 1 to Floor 2)"
+                  >
+                    <ArrowRightLeft className="w-3.5 h-3.5" /> Copy Floor
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowTemplatesModal(true)}
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-cyan-500 cursor-pointer whitespace-nowrap"
+                    title="Browse or apply custom floor layout templates"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" /> Templates{templates.length > 0 ? ` (${templates.length})` : ''}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDesignMode((prev) => !prev);
+                      setActiveTool('select');
+                    }}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                      designMode
+                        ? 'bg-amber-500 text-slate-950 border-amber-600'
+                        : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700 hover:border-cyan-500'
+                    }`}
+                  >
+                    <Grid3X3 className="w-3.5 h-3.5" />
+                    {designMode ? 'Exit Designer' : 'Design Floor Layout'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDesignMode(true);
+                      setIsFullScreen(true);
+                    }}
+                    className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-cyan-600/60 bg-cyan-50 dark:bg-cyan-950/50 text-cyan-800 dark:text-cyan-200 hover:bg-cyan-100 dark:hover:bg-cyan-900/60 cursor-pointer whitespace-nowrap"
+                    title="Expand Floor Layout Designer to full browser tab"
+                  >
+                    <Maximize2 className="w-3.5 h-3.5" /> Full Screen
+                  </button>
+                </>
               )}
             </div>
           </div>
+          )}
 
           {/* Floor Schema Designer Toolbar */}
           {designMode && canManage && viewMode !== 'table' && (
-            <div className="bg-slate-50 dark:bg-slate-900/95 rounded-xl border border-amber-400/70 dark:border-amber-500/40 p-3.5 space-y-3">
+            <div className="shrink-0 bg-slate-50 dark:bg-slate-900/95 rounded-xl border border-amber-400/70 dark:border-amber-500/40 p-3 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-semibold text-slate-900 dark:text-white">
-                  Floor Layout Designer — Click empty grid cells to place desks or rooms; click existing cells to inspect or erase.
+                <div className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-2 flex-wrap">
+                  <span>Floor Layout Designer</span>
+                  <span className="font-normal text-[11px] text-slate-500 dark:text-slate-400">
+                    Drag to multi-select · Ctrl+Click add/remove · Drag with Desk/Wall/Erase to paint · Ctrl+C / Ctrl+V
+                  </span>
                 </div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <label className="flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={handleUndo}
+                    disabled={undoStack.length === 0}
+                    className="flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-40 hover:border-cyan-500 cursor-pointer"
+                    title="Undo (Ctrl+Z)"
+                  >
+                    <Undo2 className="w-3.5 h-3.5" /> Undo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRedo}
+                    disabled={redoStack.length === 0}
+                    className="flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-40 hover:border-cyan-500 cursor-pointer"
+                    title="Redo (Ctrl+Y)"
+                  >
+                    <Redo2 className="w-3.5 h-3.5" /> Redo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={openSaveTemplateModal}
+                    className="flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-cyan-500 cursor-pointer"
+                    title="Save this floor layout as a reusable custom template"
+                  >
+                    <BookmarkPlus className="w-3.5 h-3.5" /> Save Template
+                  </button>
+                  <label className="flex items-center gap-1.5 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer select-none ml-1">
                     <input
                       type="checkbox"
                       checked={syncDeskToAssetsOnSave}
                       onChange={(e) => setSyncDeskToAssetsOnSave(e.target.checked)}
                       className="rounded border-slate-300"
                     />
-                    Sync desk codes to assigned assets
+                    Sync desks to assets
                   </label>
                   {hasUnsavedChanges && (
                     <button
@@ -1910,9 +2979,12 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                         setDraftRows(activeFloor.rows);
                         setDraftCols(activeFloor.cols);
                         setDraftCells(activeFloor.cells);
+                        clearSelection();
+                        setUndoStack([]);
+                        setRedoStack([]);
                         setHasUnsavedChanges(false);
                       }}
-                      className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 cursor-pointer"
+                      className="flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-800 cursor-pointer"
                     >
                       <RotateCcw className="w-3.5 h-3.5" /> Discard
                     </button>
@@ -1921,7 +2993,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                     type="button"
                     disabled={savingFloor}
                     onClick={() => handleSaveFloor()}
-                    className="flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 cursor-pointer"
+                    className="flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 cursor-pointer"
                   >
                     <Save className="w-3.5 h-3.5" />
                     {savingFloor ? 'Saving...' : hasUnsavedChanges ? 'Save Floor Plan *' : 'Save Floor Plan'}
@@ -1934,13 +3006,13 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setActiveTool('select')}
-                  className={`px-2.5 py-1 rounded-md text-xs font-medium border cursor-pointer transition-colors ${
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium border cursor-pointer transition-colors ${
                     activeTool === 'select'
                       ? 'bg-slate-900 text-white border-slate-900 dark:bg-cyan-600 dark:border-cyan-500'
                       : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700'
                   }`}
                 >
-                  Select / Inspect
+                  <MousePointer2 className="w-3.5 h-3.5" /> Select / Multi-Select
                 </button>
                 {(Object.keys(ZONE_META) as SeatingCellKind[]).map((kind) => {
                   const meta = ZONE_META[kind];
@@ -1974,82 +3046,147 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                 </button>
               </div>
 
-              {/* Grid Dimensions & Quick Templates */}
+              {/* Clipboard, Quick Multi-Select, Grid Size & Preset Templates */}
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800 text-xs">
-                <div className="flex items-center gap-3 font-mono tabular-nums flex-wrap">
-                  <div className="flex items-center gap-1">
-                    <span className="font-sans text-slate-600 dark:text-slate-400 mr-0.5">Rows (4–150):</span>
-                    <button
-                      type="button"
-                      onClick={() => applyDraftRows(draftRows - 1)}
-                      className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 cursor-pointer hover:border-cyan-500"
-                    >
-                      -
-                    </button>
-                    <input
-                      type="number"
-                      min={4}
-                      max={150}
-                      value={draftRows}
-                      onChange={(e) => applyDraftRows(Number(e.target.value))}
-                      aria-label="Schema grid rows"
-                      className="w-14 px-1.5 py-0.5 text-center font-semibold bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded text-slate-900 dark:text-white"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => applyDraftRows(draftRows + 1)}
-                      className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 cursor-pointer hover:border-cyan-500"
-                    >
-                      +
-                    </button>
-                  </div>
-
-                  <div className="flex items-center gap-1">
-                    <span className="font-sans text-slate-600 dark:text-slate-400 mr-0.5">Cols (4–150):</span>
-                    <button
-                      type="button"
-                      onClick={() => applyDraftCols(draftCols - 1)}
-                      className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 cursor-pointer hover:border-cyan-500"
-                    >
-                      -
-                    </button>
-                    <input
-                      type="number"
-                      min={4}
-                      max={150}
-                      value={draftCols}
-                      onChange={(e) => applyDraftCols(Number(e.target.value))}
-                      aria-label="Schema grid columns"
-                      className="w-14 px-1.5 py-0.5 text-center font-semibold bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded text-slate-900 dark:text-white"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => applyDraftCols(draftCols + 1)}
-                      className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 cursor-pointer hover:border-cyan-500"
-                    >
-                      +
-                    </button>
-                  </div>
-                </div>
-
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <button
                     type="button"
+                    onClick={handleCopySelection}
+                    disabled={selectedCells.length === 0}
+                    className="flex items-center gap-1 px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-40 hover:border-cyan-500 cursor-pointer"
+                    title="Copy selected desks/rooms (Ctrl+C)"
+                  >
+                    <Copy className="w-3.5 h-3.5" /> Copy{selectedCells.length > 0 ? ` (${selectedCells.length})` : ''}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handlePasteAtAnchor()}
+                    disabled={!clipboard}
+                    className="flex items-center gap-1 px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 disabled:opacity-40 hover:border-cyan-500 cursor-pointer"
+                    title={clipboard ? `Paste ${clipboard.cells.length} copied cells (Ctrl+V)` : 'Copy cells first'}
+                  >
+                    <ClipboardPaste className="w-3.5 h-3.5" /> Paste{clipboard ? ` (${clipboard.cells.length})` : ''}
+                  </button>
+                  <label className="flex items-center gap-1 text-[11px] text-slate-600 dark:text-slate-400 cursor-pointer select-none px-1">
+                    <input
+                      type="checkbox"
+                      checked={pasteKeepEmpty}
+                      onChange={(e) => setPasteKeepEmpty(e.target.checked)}
+                      className="rounded border-slate-300"
+                    />
+                    Paste as Empty
+                  </label>
+
+                  <span className="text-slate-300 dark:text-slate-700 mx-0.5">|</span>
+
+                  <button
+                    type="button"
+                    onClick={() => handleSelectQuickGroup('all_seats')}
+                    className="flex items-center gap-1 px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-cyan-500 cursor-pointer"
+                  >
+                    <CheckSquare className="w-3 h-3" /> All Desks
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectQuickGroup('empty_seats')}
+                    className="px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-cyan-500 cursor-pointer"
+                  >
+                    Empty Desks
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectQuickGroup('occupied_seats')}
+                    className="px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-cyan-500 cursor-pointer"
+                  >
+                    Occupied
+                  </button>
+                  {(selectedCoords.length > 0 || selectedCellId) && (
+                    <button
+                      type="button"
+                      onClick={clearSelection}
+                      className="px-2 py-1 rounded-md border border-cyan-400 dark:border-cyan-700 bg-cyan-50 dark:bg-cyan-950/50 text-cyan-800 dark:text-cyan-200 font-semibold cursor-pointer"
+                    >
+                      Deselect ({Math.max(selectedCoords.length, selectedCells.length)})
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  <div className="flex items-center gap-2 font-mono tabular-nums">
+                    <div className="flex items-center gap-1">
+                      <span className="font-sans text-slate-600 dark:text-slate-400">Rows:</span>
+                      <button
+                        type="button"
+                        onClick={() => applyDraftRows(draftRows - 1)}
+                        className="px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 cursor-pointer hover:border-cyan-500"
+                      >
+                        -
+                      </button>
+                      <input
+                        type="number"
+                        min={4}
+                        max={150}
+                        value={draftRows}
+                        onChange={(e) => applyDraftRows(Number(e.target.value))}
+                        aria-label="Schema grid rows"
+                        className="w-12 px-1 py-0.5 text-center font-semibold bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded text-slate-900 dark:text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => applyDraftRows(draftRows + 1)}
+                        className="px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 cursor-pointer hover:border-cyan-500"
+                      >
+                        +
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      <span className="font-sans text-slate-600 dark:text-slate-400">Cols:</span>
+                      <button
+                        type="button"
+                        onClick={() => applyDraftCols(draftCols - 1)}
+                        className="px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 cursor-pointer hover:border-cyan-500"
+                      >
+                        -
+                      </button>
+                      <input
+                        type="number"
+                        min={4}
+                        max={150}
+                        value={draftCols}
+                        onChange={(e) => applyDraftCols(Number(e.target.value))}
+                        aria-label="Schema grid columns"
+                        className="w-12 px-1 py-0.5 text-center font-semibold bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded text-slate-900 dark:text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => applyDraftCols(draftCols + 1)}
+                        className="px-1.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 cursor-pointer hover:border-cyan-500"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
                     onClick={() => {
+                      pushHistory();
                       const tpl = buildOfficeTemplateClient(`F${activeFloor.levelNumber || 1}`);
                       setDraftRows(tpl.rows);
                       setDraftCols(tpl.cols);
                       setDraftCells(tpl.cells);
-                      setSelectedCellId(null);
+                      clearSelection();
                       setHasUnsavedChanges(true);
                     }}
-                    className="px-2.5 py-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-cyan-500 cursor-pointer"
+                    className="px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-cyan-500 cursor-pointer"
                   >
-                    Load Office Blueprint Template
+                    Office Preset
                   </button>
                   <button
                     type="button"
                     onClick={() => {
+                      pushHistory();
                       const targetCap = Math.max(10, Math.min(5000, activeFloor.seatingCapacity || 100));
                       const colsNeeded = Math.max(draftCols, 13);
                       const seatsPerBandRow = Math.max(1, colsNeeded >= 8 ? colsNeeded - 1 : colsNeeded);
@@ -2063,21 +3200,22 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                       setDraftCells(
                         buildDeskRowsClient(`F${activeFloor.levelNumber || 1}`, rowsNeeded, colsNeeded, targetCap)
                       );
-                      setSelectedCellId(null);
+                      clearSelection();
                       setHasUnsavedChanges(true);
                     }}
-                    className="px-2.5 py-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-cyan-500 cursor-pointer"
+                    className="px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-cyan-500 cursor-pointer"
                   >
-                    Auto-Fill Desk Bays ({activeFloor.seatingCapacity})
+                    Auto-Fill ({activeFloor.seatingCapacity})
                   </button>
                   <button
                     type="button"
                     onClick={() => {
+                      pushHistory();
                       setDraftCells([]);
-                      setSelectedCellId(null);
+                      clearSelection();
                       setHasUnsavedChanges(true);
                     }}
-                    className="px-2.5 py-1 rounded-md border border-rose-300 dark:border-rose-800 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                    className="px-2 py-1 rounded-md border border-rose-300 dark:border-rose-800 bg-white dark:bg-slate-800 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
                   >
                     Clear Canvas
                   </button>
@@ -2087,11 +3225,21 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
           )}
 
           {/* Floor Schema Diagram + Side Inspector */}
-          {(viewMode === 'diagram' || viewMode === 'split') && (
-            <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+          {(viewMode === 'diagram' || viewMode === 'split' || isFullScreen) && (
+            <div
+              className={
+                isFullScreen
+                  ? 'flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch'
+                  : 'grid grid-cols-1 xl:grid-cols-12 gap-4 items-start'
+              }
+            >
               {/* Interactive Blueprint Grid (Coordinate-positioned for 60fps up to 150x150) */}
-              <div className="xl:col-span-8 2xl:col-span-9 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
-                <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-950/40">
+              <div
+                className={`xl:col-span-8 2xl:col-span-9 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden ${
+                  isFullScreen ? 'flex flex-col min-h-0 h-full' : ''
+                }`}
+              >
+                <div className="shrink-0 px-4 py-2 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-50/70 dark:bg-slate-950/40">
                   <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
                     <span>
                       {activeBuilding.name} <span className="text-slate-400 mx-1">/</span> {activeFloor.name} Floor Schema
@@ -2102,6 +3250,11 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                     {designMode && hoverCoord && (
                       <span className="font-mono text-[11px] text-cyan-700 dark:text-cyan-400 tabular-nums">
                         · R{hoverCoord.row + 1}, C{hoverCoord.col + 1}
+                      </span>
+                    )}
+                    {clipboard && (
+                      <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-cyan-100 dark:bg-cyan-950 text-cyan-800 dark:text-cyan-200">
+                        Clipboard: {clipboard.cells.length} cell{clipboard.cells.length === 1 ? '' : 's'}
                       </span>
                     )}
                   </div>
@@ -2146,12 +3299,21 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                   </div>
                 </div>
 
-                <div className="p-3 overflow-auto max-h-[72vh] bg-slate-100/70 dark:bg-slate-950/70">
+                <div
+                  className={`p-3 overflow-auto bg-slate-100/70 dark:bg-slate-950/70 ${
+                    isFullScreen ? 'flex-1 min-h-0' : 'max-h-[72vh]'
+                  }`}
+                >
                   <div
+                    onMouseDown={handleCanvasMouseDown}
+                    onMouseUp={handleCanvasMouseUp}
                     onClick={handleCanvasBackgroundClick}
                     onMouseMove={handleCanvasMouseMove}
-                    onMouseLeave={() => setHoverCoord(null)}
-                    className={`relative bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 ${
+                    onMouseLeave={() => {
+                      setHoverCoord(null);
+                      handleCanvasMouseUp();
+                    }}
+                    className={`relative select-none bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 ${
                       designMode && canManage && activeTool !== 'select' && activeTool !== 'erase'
                         ? 'cursor-crosshair'
                         : ''
@@ -2180,9 +3342,36 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                         />
                       )}
 
+                    {/* Selected Empty Grid Slots (for Mass Fill / Merge / Paste Anchor) */}
+                    {selectedEmptyCoords.map((pt) => (
+                      <div
+                        key={`sel-empty-${pt.row}-${pt.col}`}
+                        className="pointer-events-none absolute bg-cyan-500/20 border-2 border-dashed border-cyan-600 dark:border-cyan-400 z-10"
+                        style={{
+                          left: `${pt.col * cellW}px`,
+                          top: `${pt.row * cellH}px`,
+                          width: `${cellW}px`,
+                          height: `${cellH}px`,
+                        }}
+                      />
+                    ))}
+
+                    {/* Live Drag-Selection Marquee Box */}
+                    {dragBox && (
+                      <div
+                        className="pointer-events-none absolute bg-cyan-500/15 border-2 border-cyan-500 z-20"
+                        style={{
+                          left: `${Math.min(dragBox.startCol, dragBox.endCol) * cellW}px`,
+                          top: `${Math.min(dragBox.startRow, dragBox.endRow) * cellH}px`,
+                          width: `${(Math.abs(dragBox.endCol - dragBox.startCol) + 1) * cellW}px`,
+                          height: `${(Math.abs(dragBox.endRow - dragBox.startRow) + 1) * cellH}px`,
+                        }}
+                      />
+                    )}
+
                     {/* Placed Desks & Structural Zones */}
                     {draftCells.map((cell) => {
-                      const isSelected = cell.id === selectedCellId;
+                      const isSelected = selectedCellIdSet.has(cell.id) || cell.id === selectedCellId;
                       const isSearchMatch = isCellMatchingSearch(cell);
                       const rSpan = Math.max(1, cell.rowSpan || 1);
                       const cSpan = Math.max(1, cell.colSpan || 1);
@@ -2203,7 +3392,11 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              handleOccupiedCellClick(cell);
+                              if (skipNextClickRef.current) {
+                                skipNextClickRef.current = false;
+                                return;
+                              }
+                              handleOccupiedCellClick(cell, e);
                             }}
                             style={posStyle}
                             title={
@@ -2211,7 +3404,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                                 ? `${cell.assignedUserName} (${cell.seatCode || 'Desk'}) — ${
                                     summaryText || 'No assigned assets'
                                   }`
-                                : `Empty Desk (${cell.seatCode || 'Unlabeled'}) — Click to assign employee`
+                                : `Empty Desk (${cell.seatCode || 'Unlabeled'}) — Click to assign employee or Ctrl+Click to multi-select`
                             }
                             className={`absolute border px-1.5 py-0.5 text-left flex flex-col justify-center overflow-hidden transition-colors cursor-pointer select-none ${
                               isOccupied
@@ -2265,7 +3458,11 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            handleOccupiedCellClick(cell);
+                            if (skipNextClickRef.current) {
+                              skipNextClickRef.current = false;
+                              return;
+                            }
+                            handleOccupiedCellClick(cell, e);
                           }}
                           style={{
                             ...posStyle,
@@ -2289,18 +3486,266 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                 </div>
               </div>
 
-              {/* Right-Side Desk & Assigned Asset Inspector */}
-              <div className="xl:col-span-4 2xl:col-span-3 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-4">
-                {!selectedCell ? (
+              {/* Right-Side Desk, Mass Update & Assigned Asset Inspector */}
+              <div
+                className={`xl:col-span-4 2xl:col-span-3 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-4 ${
+                  isFullScreen ? 'h-full overflow-y-auto' : ''
+                }`}
+              >
+                {isMultiOrEmptySelection ? (
+                  (() => {
+                    const selectedSeatsCount = selectedCells.filter((c) => c.kind === 'seat').length;
+                    const selectedRoomsCount = selectedCells.length - selectedSeatsCount;
+                    const targetNumberCount =
+                      selectedSeatsCount + (massIncludeEmptySlots ? selectedEmptyCoords.length : 0);
+                    const startNum = Math.max(0, Math.floor(Number(massDeskStart) || 1));
+                    const padLen = Math.max(1, Math.min(5, Math.floor(Number(massDeskPad) || 2)));
+                    const previewSample = Array.from(
+                      { length: Math.min(3, Math.max(1, targetNumberCount)) },
+                      (_, i) => `${massDeskPrefix}${String(startNum + i).padStart(padLen, '0')}`
+                    ).join(', ');
+
+                    return (
+                      <div className="space-y-4">
+                        <div className="flex items-start justify-between gap-2 pb-3 border-b border-slate-200 dark:border-slate-800">
+                          <div>
+                            <div className="text-[11px] font-semibold uppercase tracking-wide text-cyan-700 dark:text-cyan-400">
+                              Mass Update Selection
+                            </div>
+                            <h4 className="text-sm font-bold text-slate-900 dark:text-white mt-0.5 tabular-nums">
+                              {selectedSeatsCount} Desk{selectedSeatsCount === 1 ? '' : 's'}
+                              {selectedRoomsCount > 0 ? ` · ${selectedRoomsCount} Room${selectedRoomsCount === 1 ? '' : 's'}` : ''}
+                              {selectedEmptyCoords.length > 0 ? ` · ${selectedEmptyCoords.length} Blank` : ''}
+                            </h4>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={clearSelection}
+                            className="px-2 py-1 text-[11px] font-medium rounded-md border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                          >
+                            Deselect
+                          </button>
+                        </div>
+
+                        {/* Quick Bulk Actions */}
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={handleMassMarkEmpty}
+                            disabled={selectedSeatsCount === 0}
+                            className="flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-semibold rounded-lg border border-amber-400/70 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/50 disabled:opacity-40 cursor-pointer"
+                          >
+                            <UserMinus className="w-3.5 h-3.5" /> Mark Empty
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleCopySelection}
+                            disabled={selectedCells.length === 0}
+                            className="flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 hover:border-cyan-500 disabled:opacity-40 cursor-pointer"
+                          >
+                            <Copy className="w-3.5 h-3.5" /> Copy Block
+                          </button>
+                          {clipboard && (
+                            <button
+                              type="button"
+                              onClick={() => handlePasteAtAnchor()}
+                              className="flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-semibold rounded-lg border border-cyan-500/60 bg-cyan-50 dark:bg-cyan-950/40 text-cyan-800 dark:text-cyan-200 hover:bg-cyan-100 dark:hover:bg-cyan-900/50 cursor-pointer"
+                            >
+                              <ClipboardPaste className="w-3.5 h-3.5" /> Paste Here
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={handleMassDeleteSelected}
+                            disabled={selectedCells.length === 0}
+                            className="flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-semibold rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/50 disabled:opacity-40 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" /> Delete Cells
+                          </button>
+                        </div>
+
+                        {/* Mass Custom Desk Numbering */}
+                        <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 space-y-2.5">
+                          <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                            <Hash className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+                            Custom Desk Numbering
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                                Desk Prefix
+                              </label>
+                              <input
+                                type="text"
+                                value={massDeskPrefix}
+                                onChange={(e) => setMassDeskPrefix(e.target.value)}
+                                placeholder="e.g. F1-D"
+                                className="w-full px-2 py-1 text-xs font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                                Start #
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                value={massDeskStart}
+                                onChange={(e) => setMassDeskStart(Number(e.target.value))}
+                                className="w-full px-2 py-1 text-xs font-mono bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                              />
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                                Zero Padding
+                              </label>
+                              <select
+                                value={massDeskPad}
+                                onChange={(e) => setMassDeskPad(Number(e.target.value))}
+                                className="w-full px-2 py-1 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                              >
+                                <option value={1}>None (1, 2)</option>
+                                <option value={2}>2 digits (01, 02)</option>
+                                <option value={3}>3 digits (001, 002)</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                                Sequence Order
+                              </label>
+                              <select
+                                value={massDeskDirection}
+                                onChange={(e) => setMassDeskDirection(e.target.value as 'row' | 'col')}
+                                className="w-full px-2 py-1 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                              >
+                                <option value="row">Row by Row (L→R)</option>
+                                <option value="col">Column by Column (T→B)</option>
+                              </select>
+                            </div>
+                          </div>
+
+                          {selectedEmptyCoords.length > 0 && (
+                            <label className="flex items-center gap-1.5 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={massIncludeEmptySlots}
+                                onChange={(e) => setMassIncludeEmptySlots(e.target.checked)}
+                                className="rounded border-slate-300"
+                              />
+                              Also create empty desks in {selectedEmptyCoords.length} blank slot{selectedEmptyCoords.length === 1 ? '' : 's'}
+                            </label>
+                          )}
+
+                          <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                            Preview: <strong className="text-slate-800 dark:text-slate-200">{previewSample}{targetNumberCount > 3 ? ', ...' : ''}</strong>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={handleMassApplyDeskNumbers}
+                            disabled={targetNumberCount === 0}
+                            className="w-full py-1.5 text-xs font-semibold rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white disabled:opacity-40 cursor-pointer"
+                          >
+                            Apply Desk Numbers ({targetNumberCount})
+                          </button>
+                        </div>
+
+                        {/* Mass Fill / Convert / Merge into Room */}
+                        <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 space-y-2.5">
+                          <div className="text-xs font-bold text-slate-900 dark:text-white">
+                            Fill, Convert or Merge Area
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                              Cell / Zone Type
+                            </label>
+                            <select
+                              value={massZoneKind}
+                              onChange={(e) => setMassZoneKind(e.target.value as SeatingCellKind)}
+                              className="w-full px-2 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                            >
+                              {(Object.keys(ZONE_META) as SeatingCellKind[]).map((k) => (
+                                <option key={k} value={k}>
+                                  {ZONE_META[k].label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          {massZoneKind !== 'seat' && (
+                            <div className="space-y-2">
+                              <div>
+                                <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                                  Custom Room Label (Optional)
+                                </label>
+                                <input
+                                  type="text"
+                                  value={massZoneLabel}
+                                  onChange={(e) => setMassZoneLabel(e.target.value)}
+                                  placeholder={ZONE_META[massZoneKind].label}
+                                  className="w-full px-2 py-1 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md text-slate-900 dark:text-slate-100"
+                                />
+                              </div>
+                              {massZoneKind === 'custom_zone' && (
+                                <div className="flex items-center gap-2">
+                                  <span className="text-[11px] text-slate-600 dark:text-slate-400">Fill Color:</span>
+                                  <input
+                                    type="color"
+                                    value={massZoneColor}
+                                    onChange={(e) => setMassZoneColor(e.target.value)}
+                                    className="h-6 w-12 rounded cursor-pointer border border-slate-300 dark:border-slate-700"
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleMassFillOrConvert(false)}
+                              className="flex-1 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 hover:border-cyan-500 cursor-pointer"
+                            >
+                              Fill Each Cell
+                            </button>
+                            {massZoneKind !== 'seat' && (
+                              <button
+                                type="button"
+                                onClick={() => handleMassFillOrConvert(true)}
+                                className="flex-1 py-1.5 text-xs font-semibold rounded-lg bg-slate-900 dark:bg-cyan-600 text-white hover:opacity-90 cursor-pointer"
+                              >
+                                Merge 1 Room
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {hasUnsavedChanges && (
+                          <button
+                            type="button"
+                            disabled={savingFloor}
+                            onClick={() => handleSaveFloor()}
+                            className="w-full py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1.5"
+                          >
+                            <Save className="w-3.5 h-3.5" />
+                            {savingFloor ? 'Saving...' : 'Save Floor Plan Changes'}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })()
+                ) : !selectedCell ? (
                   <div className="py-8 text-center space-y-2">
                     <div className="w-10 h-10 mx-auto rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-500 dark:text-slate-400">
                       <MapPin className="w-5 h-5" />
                     </div>
                     <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
-                      Select a Desk or Room
+                      Select a Desk, Room, or Drag Area
                     </h4>
                     <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                      Click any seat on the floor diagram to view the assigned employee and their IT hardware inventory (laptops, monitors, CPU, keyboard, mouse, servers).
+                      Click any seat to view the assigned employee &amp; IT hardware, or drag across cells in Design Mode to copy, mass-number desks, mark empty, or merge rooms.
                     </p>
                   </div>
                 ) : selectedCell.kind === 'seat' ? (
@@ -2323,14 +3768,24 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                             </h4>
                           </div>
                           {designMode && canManage && (
-                            <button
-                              type="button"
-                              onClick={deleteSelectedCell}
-                              className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
-                              title="Remove desk from floor"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={handleCopySelection}
+                                className="p-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                                title="Copy desk (Ctrl+C)"
+                              >
+                                <Copy className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={deleteSelectedCell}
+                                className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                                title="Remove desk from floor"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
                           )}
                         </div>
 
@@ -2523,14 +3978,24 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                             </h4>
                           </div>
                           {canManage && (
-                            <button
-                              type="button"
-                              onClick={deleteSelectedCell}
-                              className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
-                              title="Remove zone"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={handleCopySelection}
+                                className="p-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                                title="Copy room/zone (Ctrl+C)"
+                              >
+                                <Copy className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={deleteSelectedCell}
+                                className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                                title="Remove zone"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </div>
                           )}
                         </div>
 
@@ -2644,7 +4109,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
           )}
 
           {/* Seating & Assigned Asset Roster Table */}
-          {(viewMode === 'table' || viewMode === 'split') && (
+          {!isFullScreen && (viewMode === 'table' || viewMode === 'split') && (
             <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -2795,7 +4260,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
 
       {/* Modal: Create / Edit Building */}
       {showBuildingModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
           <div className="bg-white dark:bg-slate-900 max-w-lg w-full p-6 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
@@ -2900,14 +4365,25 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                     </label>
                     <select
                       value={bldgPreset}
-                      onChange={(e) => setBldgPreset(e.target.value as 'office_template' | 'desk_rows' | 'blank')}
+                      onChange={(e) => setBldgPreset(e.target.value)}
                       className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
                     >
-                      <option value="office_template">
-                        Office Blueprint Template (Desks, Meeting Cabin, Lift, Server Room, Conference, Pantry, Washrooms)
-                      </option>
-                      <option value="desk_rows">Auto-Fill Workstation Desk Rows with Aisles</option>
-                      <option value="blank">Blank Grid Canvas (Design from Scratch)</option>
+                      <optgroup label="Built-in Layouts">
+                        <option value="office_template">
+                          Office Blueprint Template (Desks, Meeting Cabin, Lift, Server Room, Conference, Pantry, Washrooms)
+                        </option>
+                        <option value="desk_rows">Auto-Fill Workstation Desk Rows with Aisles</option>
+                        <option value="blank">Blank Grid Canvas (Design from Scratch)</option>
+                      </optgroup>
+                      {templates.length > 0 && (
+                        <optgroup label="Custom Saved Templates">
+                          {templates.map((t) => (
+                            <option key={t.id} value={`tpl:${t.id}`}>
+                              {t.name} ({t.rows}×{t.cols} · {t.cells.filter((c) => c.kind === 'seat').length} desks)
+                            </option>
+                          ))}
+                        </optgroup>
+                      )}
                     </select>
                   </div>
                 </>
@@ -2964,7 +4440,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
 
       {/* Modal: Add / Edit Floor */}
       {showFloorModal && activeBuilding && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
           <div className="bg-white dark:bg-slate-900 max-w-md w-full p-6 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
@@ -3063,12 +4539,23 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                   </label>
                   <select
                     value={flrPreset}
-                    onChange={(e) => setFlrPreset(e.target.value as 'office_template' | 'desk_rows' | 'blank')}
+                    onChange={(e) => setFlrPreset(e.target.value)}
                     className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
                   >
-                    <option value="office_template">Office Blueprint Template</option>
-                    <option value="desk_rows">Auto-Fill Desk Bays</option>
-                    <option value="blank">Blank Grid</option>
+                    <optgroup label="Built-in Layouts">
+                      <option value="office_template">Office Blueprint Template</option>
+                      <option value="desk_rows">Auto-Fill Desk Bays</option>
+                      <option value="blank">Blank Grid</option>
+                    </optgroup>
+                    {templates.length > 0 && (
+                      <optgroup label="Custom Saved Templates">
+                        {templates.map((t) => (
+                          <option key={t.id} value={`tpl:${t.id}`}>
+                            {t.name} ({t.rows}×{t.cols} · {t.cells.filter((c) => c.kind === 'seat').length} desks)
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
                   </select>
                 </div>
               )}
@@ -3094,9 +4581,351 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
         </div>
       )}
 
+      {/* Modal: Copy Floor -> Floor Template */}
+      {showCopyFloorModal && activeBuilding && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+          <div className="bg-white dark:bg-slate-900 max-w-lg w-full p-6 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <ArrowRightLeft className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+                Copy Floor Layout to Other Floors
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowCopyFloorModal(false)}
+                className="p-1 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleExecuteCopyFloorToFloor} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Source Floor Layout
+                </label>
+                <select
+                  value={copySourceKey}
+                  onChange={(e) => {
+                    const nextSrc = e.target.value;
+                    setCopySourceKey(nextSrc);
+                    setCopyTargetKeys((prev) => prev.filter((k) => k !== nextSrc));
+                  }}
+                  className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                >
+                  {orgBuildings.map((b) => (
+                    <optgroup key={b.id} label={b.name}>
+                      {b.floors
+                        .slice()
+                        .sort((a, f2) => (a.levelNumber || 0) - (f2.levelNumber || 0))
+                        .map((f) => {
+                          const isLive = b.id === activeBuilding.id && f.id === activeFloor?.id;
+                          return (
+                            <option key={`${b.id}::${f.id}`} value={`${b.id}::${f.id}`}>
+                              {b.name} · {f.name} ({isLive ? `${draftRows}×${draftCols}, Live Draft` : `${f.rows}×${f.cols}`})
+                            </option>
+                          );
+                        })}
+                    </optgroup>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Target Floors (select one or more)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const [srcBldgId] = copySourceKey.split('::');
+                      const bldg = orgBuildings.find((b) => b.id === srcBldgId) || activeBuilding;
+                      const allOther = bldg.floors
+                        .map((f) => `${bldg.id}::${f.id}`)
+                        .filter((k) => k !== copySourceKey);
+                      setCopyTargetKeys(allOther);
+                    }}
+                    className="text-[11px] font-semibold text-cyan-700 dark:text-cyan-400 hover:underline cursor-pointer"
+                  >
+                    Select All Other Floors
+                  </button>
+                </div>
+
+                <div className="max-h-44 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 divide-y divide-slate-200 dark:divide-slate-800">
+                  {orgBuildings.flatMap((b) =>
+                    b.floors
+                      .slice()
+                      .sort((a, f2) => (a.levelNumber || 0) - (f2.levelNumber || 0))
+                      .map((f) => {
+                        const key = `${b.id}::${f.id}`;
+                        if (key === copySourceKey) return null;
+                        const checked = copyTargetKeys.includes(key);
+                        return (
+                          <label
+                            key={key}
+                            className="flex items-center justify-between px-3 py-2 text-xs text-slate-800 dark:text-slate-200 hover:bg-slate-100/70 dark:hover:bg-slate-800/60 cursor-pointer"
+                          >
+                            <span className="flex items-center gap-2">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setCopyTargetKeys((prev) => Array.from(new Set([...prev, key])));
+                                  } else {
+                                    setCopyTargetKeys((prev) => prev.filter((k) => k !== key));
+                                  }
+                                }}
+                                className="rounded border-slate-300"
+                              />
+                              <span className="font-semibold">{b.name}</span>
+                              <span className="text-slate-400">·</span>
+                              <span>{f.name}</span>
+                            </span>
+                            <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                              {f.cells.filter((c) => c.kind === 'seat').length} desks
+                            </span>
+                          </label>
+                        );
+                      })
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-2 p-3 rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 text-xs text-slate-700 dark:text-slate-300">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={copyClearUsers}
+                    onChange={(e) => setCopyClearUsers(e.target.checked)}
+                    className="rounded border-slate-300"
+                  />
+                  Clear employee assignments on target floors (mark desks Empty)
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={copyAutoPrefix}
+                    onChange={(e) => setCopyAutoPrefix(e.target.checked)}
+                    className="rounded border-slate-300"
+                  />
+                  Auto-update desk code floor prefix (e.g. F1-D01 → F2-D01)
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={copyGridDims}
+                    onChange={(e) => setCopyGridDims(e.target.checked)}
+                    className="rounded border-slate-300"
+                  />
+                  Match target floor grid dimensions (Rows × Cols)
+                </label>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setShowCopyFloorModal(false)}
+                  className="px-3 py-1.5 text-xs text-slate-600 dark:text-slate-400 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingModal || copyTargetKeys.length === 0}
+                  className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white disabled:opacity-40 cursor-pointer"
+                >
+                  {submittingModal
+                    ? 'Copying...'
+                    : `Copy Layout to ${copyTargetKeys.length} Floor${copyTargetKeys.length === 1 ? '' : 's'}`}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Save Custom Floor Template */}
+      {showSaveTemplateModal && activeFloor && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+          <div className="bg-white dark:bg-slate-900 max-w-md w-full p-6 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <BookmarkPlus className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+                Save Custom Floor Template
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowSaveTemplateModal(false)}
+                className="p-1 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveCustomTemplate} className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Template Name *
+                </label>
+                <input
+                  type="text"
+                  required
+                  maxLength={100}
+                  value={tplName}
+                  onChange={(e) => setTplName(e.target.value)}
+                  placeholder="e.g. Standard 100-Seat Operations Floor"
+                  className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Description (Optional)
+                </label>
+                <textarea
+                  rows={2}
+                  maxLength={260}
+                  value={tplDescription}
+                  onChange={(e) => setTplDescription(e.target.value)}
+                  placeholder="Includes server room, 2 cabins, and 100 desks..."
+                  className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400">
+                Saves <strong className="text-slate-900 dark:text-white font-mono">{draftRows}×{draftCols}</strong> grid with{' '}
+                <strong className="text-slate-900 dark:text-white font-mono">{floorStats.placedSeats}</strong> desks and{' '}
+                <strong className="text-slate-900 dark:text-white font-mono">
+                  {draftCells.filter((c) => c.kind !== 'seat').length}
+                </strong>{' '}
+                rooms/zones. Assigned employee names are cleared automatically so the template stays reusable.
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setShowSaveTemplateModal(false)}
+                  className="px-3 py-1.5 text-xs text-slate-600 dark:text-slate-400 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingModal || !tplName.trim()}
+                  className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white disabled:opacity-50 cursor-pointer"
+                >
+                  {submittingModal ? 'Saving...' : 'Save Custom Template'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Custom Floor Templates Library */}
+      {showTemplatesModal && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+          <div className="bg-white dark:bg-slate-900 max-w-xl w-full p-6 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <FolderOpen className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+                Custom Floor Layout Templates
+              </h3>
+              <div className="flex items-center gap-2">
+                {activeFloor && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowTemplatesModal(false);
+                      openSaveTemplateModal();
+                    }}
+                    className="flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white cursor-pointer"
+                  >
+                    <BookmarkPlus className="w-3.5 h-3.5" /> Save Current Floor
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowTemplatesModal(false)}
+                  className="p-1 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {templates.length === 0 ? (
+              <div className="py-10 text-center space-y-2 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl">
+                <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  No custom floor templates saved yet.
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
+                  Design any floor layout, click &ldquo;Save Template&rdquo;, and reuse it across floors or new buildings anytime.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                {templates.map((tpl) => {
+                  const deskCnt = tpl.cells.filter((c) => c.kind === 'seat').length;
+                  const roomCnt = tpl.cells.length - deskCnt;
+                  return (
+                    <div
+                      key={tpl.id}
+                      className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-slate-900 dark:text-white truncate">{tpl.name}</div>
+                        {tpl.description && (
+                          <div className="text-[11px] text-slate-600 dark:text-slate-400 truncate mt-0.5">
+                            {tpl.description}
+                          </div>
+                        )}
+                        <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-1">
+                          {tpl.rows}×{tpl.cols} grid · {deskCnt} desks · {roomCnt} rooms
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {activeFloor && (
+                          <button
+                            type="button"
+                            onClick={() => handleApplyCustomTemplateToCurrentFloor(tpl)}
+                            className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white cursor-pointer"
+                          >
+                            Apply to {activeFloor.name}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteCustomTemplate(tpl)}
+                          className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                          title="Delete template"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="flex justify-end pt-2 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setShowTemplatesModal(false)}
+                className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Modal: Confirm Delete Building or Floor */}
       {confirmDelete && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/60 backdrop-blur-xs">
           <div className="bg-white dark:bg-slate-900 max-w-md w-full p-6 rounded-2xl border border-rose-500/40 shadow-2xl space-y-4">
             <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <AlertCircle className="w-5 h-5 text-rose-500" />

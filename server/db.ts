@@ -31,6 +31,7 @@ import {
   SeatingBuilding,
   SeatingFloor,
   SeatingCell,
+  SeatingFloorTemplate,
 } from '../src/types';
 
 import {
@@ -83,6 +84,7 @@ export interface DatabaseSchema {
   technicianTasks: TechnicianAssignedTask[];
   announcements: PortalAnnouncement[];
   seatingBuildings: SeatingBuilding[];
+  seatingTemplates: SeatingFloorTemplate[];
   currentUserId: string;
   nextTicketSequence: number;
 }
@@ -263,6 +265,9 @@ class DatabaseEngine {
         if (!Array.isArray(parsed.announcements)) parsed.announcements = [];
         if (!Array.isArray(parsed.seatingBuildings)) {
           parsed.seatingBuildings = createDefaultSeatingBuildings(parsed.organizations || initialOrganizations, parsed.users || initialUsers);
+        }
+        if (!Array.isArray(parsed.seatingTemplates)) {
+          parsed.seatingTemplates = [];
         }
         if (!parsed.attendanceSchedule) {
           parsed.attendanceSchedule = {
@@ -520,6 +525,7 @@ class DatabaseEngine {
       technicianTasks: [],
       announcements: [],
       seatingBuildings: createDefaultSeatingBuildings(initialOrganizations, initialUsers),
+      seatingTemplates: [],
       currentUserId: '', // By default: guest session (landing on End User Portal)
       nextTicketSequence: 110,
     };

@@ -745,3 +745,16 @@ export interface SeatingBuilding {
   createdAt: string;
   updatedAt?: string;
 }
+
+export interface SeatingFloorTemplate {
+  id: string;
+  organizationId?: string;
+  name: string;
+  description?: string;
+  rows: number;
+  cols: number;
+  cells: SeatingCell[];
+  createdBy?: string;
+  createdAt: string;
+  updatedAt?: string;
+}

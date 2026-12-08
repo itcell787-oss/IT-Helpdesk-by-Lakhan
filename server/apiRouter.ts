@@ -45,6 +45,7 @@ import {
   SeatingFloor,
   SeatingCell,
   SeatingCellKind,
+  SeatingFloorTemplate,
 } from '../src/types';
 
 export const apiRouter = Router();
@@ -6231,6 +6232,7 @@ apiRouter.post('/seating/buildings', (req: Request, res: Response) => {
     initialFloorCount,
     defaultFloorCapacity,
     layoutPreset,
+    templateId,
   } = req.body || {};
 
   const trimmedName = typeof name === 'string' ? name.trim() : '';
@@ -6254,6 +6256,25 @@ apiRouter.post('/seating/buildings', (req: Request, res: Response) => {
   const nowIso = new Date().toISOString();
   const bldgId = `bldg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const preset = typeof layoutPreset === 'string' ? layoutPreset : 'office_template';
+  const customTemplate =
+    typeof templateId === 'string' && templateId.trim()
+      ? (db.get('seatingTemplates') || []).find((t) => t.id === templateId.trim())
+      : undefined;
+
+  const cloneTemplateCellsForFloor = (tpl: SeatingFloorTemplate, floorPrefix: string): SeatingCell[] =>
+    tpl.cells.map((c, idx) => {
+      const nextSeatCode =
+        c.kind === 'seat' && c.seatCode
+          ? c.seatCode.replace(/^F\d+/i, floorPrefix)
+          : c.seatCode;
+      return {
+        ...c,
+        id: `cell-${floorPrefix.toLowerCase()}-${Date.now()}-${idx}`,
+        seatCode: nextSeatCode,
+        assignedUserId: undefined,
+        assignedUserName: undefined,
+      };
+    });
 
   const floors: SeatingFloor[] = [];
   for (let i = 1; i <= floorCount; i++) {
@@ -6261,7 +6282,11 @@ apiRouter.post('/seating/buildings', (req: Request, res: Response) => {
     let rows = 12;
     let cols = 13;
     let cells: SeatingCell[] = [];
-    if (preset === 'office_template') {
+    if (customTemplate) {
+      rows = Math.max(4, Math.min(MAX_SEATING_GRID_DIM, customTemplate.rows || 12));
+      cols = Math.max(4, Math.min(MAX_SEATING_GRID_DIM, customTemplate.cols || 13));
+      cells = cloneTemplateCellsForFloor(customTemplate, prefix);
+    } else if (preset === 'office_template') {
       cells = createOfficeFloorTemplateCells(prefix, []);
     } else if (preset === 'desk_rows') {
       rows = Math.max(10, Math.min(MAX_SEATING_GRID_DIM, Math.ceil(perFloorCap / 10) + 4));
@@ -6383,19 +6408,34 @@ apiRouter.post('/seating/buildings/:buildingId/floors', (req: Request, res: Resp
   }
 
   const building = buildings[bIdx];
-  const { name, levelNumber, seatingCapacity, rows, cols, layoutPreset } = req.body || {};
+  const { name, levelNumber, seatingCapacity, rows, cols, layoutPreset, templateId } = req.body || {};
   const nextLevel =
     Number.isInteger(Number(levelNumber)) && Number(levelNumber) >= 0
       ? Number(levelNumber)
       : (building.floors.reduce((max, f) => Math.max(max, f.levelNumber || 0), 0) + 1);
   const floorName = typeof name === 'string' && name.trim() ? name.trim().slice(0, 80) : `Floor ${nextLevel}`;
   const cap = Math.max(1, Math.min(5000, Math.floor(Number(seatingCapacity) || 100)));
-  const gridRows = Math.max(4, Math.min(MAX_SEATING_GRID_DIM, Math.floor(Number(rows) || 12)));
-  const gridCols = Math.max(4, Math.min(MAX_SEATING_GRID_DIM, Math.floor(Number(cols) || 13)));
+  let gridRows = Math.max(4, Math.min(MAX_SEATING_GRID_DIM, Math.floor(Number(rows) || 12)));
+  let gridCols = Math.max(4, Math.min(MAX_SEATING_GRID_DIM, Math.floor(Number(cols) || 13)));
   const prefix = `F${nextLevel}`;
 
+  const customTemplate =
+    typeof templateId === 'string' && templateId.trim()
+      ? (db.get('seatingTemplates') || []).find((t) => t.id === templateId.trim())
+      : undefined;
+
   let cells: SeatingCell[] = [];
-  if (layoutPreset === 'office_template') {
+  if (customTemplate) {
+    gridRows = Math.max(4, Math.min(MAX_SEATING_GRID_DIM, customTemplate.rows || gridRows));
+    gridCols = Math.max(4, Math.min(MAX_SEATING_GRID_DIM, customTemplate.cols || gridCols));
+    cells = customTemplate.cells.map((c, idx) => ({
+      ...c,
+      id: `cell-${prefix.toLowerCase()}-${Date.now()}-${idx}`,
+      seatCode: c.kind === 'seat' && c.seatCode ? c.seatCode.replace(/^F\d+/i, prefix) : c.seatCode,
+      assignedUserId: undefined,
+      assignedUserName: undefined,
+    }));
+  } else if (layoutPreset === 'office_template') {
     cells = createOfficeFloorTemplateCells(prefix, []);
   } else if (layoutPreset === 'desk_rows') {
     cells = createDeskRowsCells(prefix, gridRows, gridCols, cap);
@@ -6577,6 +6617,83 @@ apiRouter.delete('/seating/buildings/:buildingId/floors/:floorId', (req: Request
   );
 
   res.json({ success: true, building: updatedBuilding });
+});
+
+// Custom Floor Layout Templates (Admin-only)
+apiRouter.get('/seating/templates', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor || !SEATING_VIEWER_ROLES.includes(actor.role)) {
+    return res.status(403).json({ error: 'Forbidden: Only Administrators can view floor layout templates.' });
+  }
+  const templates = db.get('seatingTemplates') || [];
+  res.json(templates);
+});
+
+apiRouter.post('/seating/templates', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor || !SEATING_MANAGER_ROLES.includes(actor.role)) {
+    return res.status(403).json({ error: 'Forbidden: Only Administrators can create floor layout templates.' });
+  }
+
+  const { organizationId, name, description, rows, cols, cells } = req.body || {};
+  const trimmedName = typeof name === 'string' ? name.trim() : '';
+  if (!trimmedName) {
+    return res.status(400).json({ error: 'Template name is required.' });
+  }
+
+  const gridRows = Math.max(4, Math.min(MAX_SEATING_GRID_DIM, Math.floor(Number(rows) || 12)));
+  const gridCols = Math.max(4, Math.min(MAX_SEATING_GRID_DIM, Math.floor(Number(cols) || 13)));
+  // Always strip employee assignments so custom templates remain reusable empty blueprints
+  const cleanCells = sanitizeSeatingCells(cells, gridRows, gridCols).map((c) => ({
+    ...c,
+    assignedUserId: undefined,
+    assignedUserName: undefined,
+  }));
+
+  const nowIso = new Date().toISOString();
+  const newTemplate: SeatingFloorTemplate = {
+    id: `tpl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    organizationId: typeof organizationId === 'string' && organizationId.trim() ? organizationId.trim() : undefined,
+    name: trimmedName.slice(0, 100),
+    description: typeof description === 'string' && description.trim() ? description.trim().slice(0, 260) : undefined,
+    rows: gridRows,
+    cols: gridCols,
+    cells: cleanCells,
+    createdBy: actor.name,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  const existing = db.get('seatingTemplates') || [];
+  db.set('seatingTemplates', [newTemplate, ...existing]);
+
+  logAudit(
+    actor,
+    'seating.template_created',
+    'asset',
+    newTemplate.id,
+    `${actor.name} saved custom floor template "${newTemplate.name}" (${gridRows}x${gridCols}, ${cleanCells.filter((c) => c.kind === 'seat').length} desks)`
+  );
+
+  res.status(201).json(newTemplate);
+});
+
+apiRouter.delete('/seating/templates/:id', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor || !SEATING_MANAGER_ROLES.includes(actor.role)) {
+    return res.status(403).json({ error: 'Forbidden: Only Administrators can delete floor layout templates.' });
+  }
+
+  const { id } = req.params;
+  const templates = db.get('seatingTemplates') || [];
+  const target = templates.find((t) => t.id === id);
+  if (!target) {
+    return res.status(404).json({ error: 'Floor template not found.' });
+  }
+
+  db.set('seatingTemplates', templates.filter((t) => t.id !== id));
+  logAudit(actor, 'seating.template_deleted', 'asset', id, `${actor.name} deleted custom floor template "${target.name}"`);
+  res.json({ success: true, deletedTemplateId: id });
 });
 
 

@@ -1960,6 +1960,97 @@ async function runTestSuite() {
         delFloorRes.status === 200 && delFloorJson.building?.floors?.length === 4
       );
 
+      // 6. Custom Floor Templates API (Admin-only RBAC, PII stripping, apply to new floor, delete)
+      const techTplGet = await fetch(`${baseUrl}/api/seating/templates`, {
+        headers: { 'x-user-id': tech.id },
+      });
+      assert('Non-admin cannot view seating floor templates (403)', techTplGet.status === 403);
+
+      const techTplCreate = await fetch(`${baseUrl}/api/seating/templates`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': tech.id },
+        body: JSON.stringify({ name: 'Unauthorized Template', rows: 10, cols: 10, cells: [] }),
+      });
+      assert('Non-admin cannot create seating floor templates (403)', techTplCreate.status === 403);
+
+      const createTplRes = await fetch(`${baseUrl}/api/seating/templates`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          organizationId: primaryOrg.id,
+          name: 'Ops Wing Custom Template',
+          description: 'Reusable floor plan with server room and desk pod',
+          rows: 10,
+          cols: 12,
+          cells: [
+            {
+              id: 't1',
+              row: 0,
+              col: 0,
+              rowSpan: 1,
+              colSpan: 1,
+              kind: 'seat',
+              seatCode: 'F1-D01',
+              assignedUserId: superadmin.id,
+              assignedUserName: superadmin.name,
+            },
+            {
+              id: 't2',
+              row: 0,
+              col: 2,
+              rowSpan: 2,
+              colSpan: 2,
+              kind: 'server_room',
+              label: 'Server Room',
+            },
+          ],
+        }),
+      });
+      const createdTpl = (await createTplRes.json()) as any;
+      assert(
+        'Superadmin creates custom floor template with assigned users stripped automatically',
+        createTplRes.status === 201 &&
+          createdTpl.name === 'Ops Wing Custom Template' &&
+          createdTpl.cells?.length === 2 &&
+          !createdTpl.cells[0].assignedUserId &&
+          !createdTpl.cells[0].assignedUserName
+      );
+
+      const listTplRes = await fetch(`${baseUrl}/api/seating/templates`, {
+        headers: { 'x-user-id': superadmin.id },
+      });
+      const tplList = (await listTplRes.json()) as any[];
+      assert(
+        'Superadmin can list saved custom floor templates',
+        listTplRes.status === 200 && Array.isArray(tplList) && tplList.some((t) => t.id === createdTpl.id)
+      );
+
+      const floorFromTplRes = await fetch(`${baseUrl}/api/seating/buildings/${createdBldg.id}/floors`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          name: 'Floor 6',
+          levelNumber: 6,
+          seatingCapacity: 50,
+          templateId: createdTpl.id,
+        }),
+      });
+      const floorFromTplJson = (await floorFromTplRes.json()) as any;
+      assert(
+        'Adding a new floor from a custom template clones cells and updates desk floor prefix (F1 -> F6)',
+        floorFromTplRes.status === 201 &&
+          floorFromTplJson.floor?.rows === 10 &&
+          floorFromTplJson.floor?.cols === 12 &&
+          floorFromTplJson.floor?.cells?.some((c: any) => c.kind === 'seat' && c.seatCode === 'F6-D01') &&
+          floorFromTplJson.floor?.cells?.some((c: any) => c.kind === 'server_room')
+      );
+
+      const delTplRes = await fetch(`${baseUrl}/api/seating/templates/${createdTpl.id}`, {
+        method: 'DELETE',
+        headers: { 'x-user-id': superadmin.id },
+      });
+      assert('Superadmin can delete a custom floor template cleanly', delTplRes.status === 200);
+
       const delBldgRes = await fetch(`${baseUrl}/api/seating/buildings/${createdBldg.id}`, {
         method: 'DELETE',
         headers: { 'x-user-id': superadmin.id },

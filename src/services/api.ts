@@ -27,6 +27,7 @@ import {
   AnnouncementSeverity,
   SeatingBuilding,
   SeatingFloor,
+  SeatingFloorTemplate,
 } from '../types';
 
 function getSessionToken(): string {
@@ -358,6 +359,7 @@ export const api = {
     initialFloorCount?: number;
     defaultFloorCapacity?: number;
     layoutPreset?: 'office_template' | 'desk_rows' | 'blank';
+    templateId?: string;
   }): Promise<SeatingBuilding> {
     return request('/api/seating/buildings', {
       method: 'POST',
@@ -390,6 +392,7 @@ export const api = {
       rows?: number;
       cols?: number;
       layoutPreset?: 'office_template' | 'desk_rows' | 'blank';
+      templateId?: string;
     }
   ): Promise<{ building: SeatingBuilding; floor: SeatingFloor }> {
     return request(`/api/seating/buildings/${buildingId}/floors`, {
@@ -414,6 +417,30 @@ export const api = {
     floorId: string
   ): Promise<{ success: boolean; building: SeatingBuilding }> {
     return request(`/api/seating/buildings/${buildingId}/floors/${floorId}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async getSeatingTemplates(): Promise<SeatingFloorTemplate[]> {
+    return request('/api/seating/templates');
+  },
+
+  async createSeatingTemplate(payload: {
+    organizationId?: string;
+    name: string;
+    description?: string;
+    rows: number;
+    cols: number;
+    cells: SeatingFloor['cells'];
+  }): Promise<SeatingFloorTemplate> {
+    return request('/api/seating/templates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async deleteSeatingTemplate(id: string): Promise<{ success: boolean; deletedTemplateId: string }> {
+    return request(`/api/seating/templates/${id}`, {
       method: 'DELETE',
     });
   },
