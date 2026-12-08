@@ -28,6 +28,8 @@ import {
   RefreshCw,
   AlertCircle,
   Grid3X3,
+  Printer,
+  FileSpreadsheet,
 } from 'lucide-react';
 import {
   Asset,
@@ -40,6 +42,7 @@ import {
   UserRole,
 } from '../types';
 import { api } from '../services/api';
+import { SearchableEmployeeSelect } from './SearchableEmployeeSelect';
 
 interface SeatingPlanViewProps {
   organizations: Organization[];
@@ -277,9 +280,12 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
   const [loading, setLoading] = useState(true);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  const [selectedOrgId, setSelectedOrgId] = useState<string>(
-    currentUser?.organizationId || organizations[0]?.id || ''
-  );
+  const [selectedOrgId, setSelectedOrgId] = useState<string>(() => {
+    if (currentUser?.organizationId && organizations.some((o) => o.id === currentUser.organizationId)) {
+      return currentUser.organizationId;
+    }
+    return organizations[0]?.id || '';
+  });
   const [selectedBuildingId, setSelectedBuildingId] = useState<string>('');
   const [selectedFloorId, setSelectedFloorId] = useState<string>('');
 
@@ -302,7 +308,6 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
 
   // Selected cell in schema
   const [selectedCellId, setSelectedCellId] = useState<string | null>(null);
-  const [employeeSearch, setEmployeeSearch] = useState('');
   const [quickAssignAssetId, setQuickAssignAssetId] = useState('');
   const [assigningAssetBusy, setAssigningAssetBusy] = useState(false);
 
@@ -353,16 +358,30 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
     loadBuildings();
   }, [loadBuildings]);
 
-  // Keep selectedOrgId valid
-  useEffect(() => {
-    if (!selectedOrgId && organizations.length > 0) {
-      setSelectedOrgId(organizations[0].id);
+  // Always resolve to an organization that actually exists in the dropdown (guards against stale/deleted user.organizationId)
+  const effectiveOrgId = useMemo(() => {
+    if (selectedOrgId && organizations.some((o) => o.id === selectedOrgId)) {
+      return selectedOrgId;
     }
-  }, [organizations, selectedOrgId]);
+    if (currentUser?.organizationId && organizations.some((o) => o.id === currentUser.organizationId)) {
+      return currentUser.organizationId;
+    }
+    if (organizations.length > 0) {
+      return organizations[0].id;
+    }
+    return selectedOrgId || buildings[0]?.organizationId || '';
+  }, [selectedOrgId, organizations, currentUser?.organizationId, buildings]);
+
+  // Keep selectedOrgId state synchronized with effectiveOrgId
+  useEffect(() => {
+    if (effectiveOrgId && selectedOrgId !== effectiveOrgId) {
+      setSelectedOrgId(effectiveOrgId);
+    }
+  }, [effectiveOrgId, selectedOrgId]);
 
   const orgBuildings = useMemo(
-    () => buildings.filter((b) => b.organizationId === selectedOrgId),
-    [buildings, selectedOrgId]
+    () => buildings.filter((b) => b.organizationId === effectiveOrgId),
+    [buildings, effectiveOrgId]
   );
 
   // Sync selected building when org changes
@@ -779,7 +798,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
         setFeedback({ type: 'success', text: `Updated building "${updated.name}".` });
       } else {
         const created = await api.createSeatingBuilding({
-          organizationId: selectedOrgId || organizations[0]?.id || '',
+          organizationId: effectiveOrgId || organizations[0]?.id || '',
           name: bldgName.trim(),
           address: bldgAddress.trim() || undefined,
           totalCapacity: Math.max(1, Number(bldgTotalCap) || bldgFloorCount * bldgPerFloorCap),
@@ -789,6 +808,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
           notes: bldgNotes.trim() || undefined,
         });
         setBuildings((prev) => [...prev, created]);
+        if (created.organizationId) setSelectedOrgId(created.organizationId);
         setSelectedBuildingId(created.id);
         if (created.floors[0]) setSelectedFloorId(created.floors[0].id);
         setFeedback({
@@ -949,9 +969,23 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
     });
   }, [activeBuilding, activeFloor, draftCells, tableScope, showEmptyInTable, usersById, getAssetsForCell, normalizedSearch]);
 
+  const escapeCsvCell = (raw: unknown): string => {
+    const str = String(raw ?? '');
+    const neutralized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+    return `"${neutralized.replace(/"/g, '""')}"`;
+  };
+
+  const escapeHtml = (raw: unknown): string =>
+    String(raw ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
   const handleExportSeatingCsv = () => {
     if (!activeBuilding) return;
-    const org = organizations.find((o) => o.id === selectedOrgId);
+    const org = organizations.find((o) => o.id === effectiveOrgId);
     const headers = [
       'Organization',
       'Building',
@@ -966,7 +1000,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
       'Assigned Asset Details',
     ];
 
-    const lines = [headers.join(',')];
+    const lines = [headers.map(escapeCsvCell).join(',')];
     const floorsToExport =
       tableScope === 'building'
         ? activeBuilding.floors
@@ -991,40 +1025,396 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
           String(cellAssets.length),
           summarizeUserAssets(cellAssets),
           cellAssets.map((a) => `${a.id} ${a.name} (${a.serialNumber || a.type})`).join(' | '),
-        ].map((v) => `"${String(v).replace(/"/g, '""')}"`);
+        ].map(escapeCsvCell);
         lines.push(cols.join(','));
       }
     }
 
-    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `seating_inventory_${activeBuilding.name.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.csv`;
+    a.download = `seating_roster_${activeBuilding.name.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
 
-  // Filtered employees for Seat Inspector dropdown
-  const filteredEmployees = useMemo(() => {
-    const q = employeeSearch.trim().toLowerCase();
+  // Visual 2D Floor Schema CSV export (exact row x column spreadsheet map + desk inventory key)
+  const handleExportFloorSchemaCsv = () => {
+    if (!activeBuilding || !activeFloor) return;
+    const org = organizations.find((o) => o.id === effectiveOrgId);
+
+    // Determine active bounding box so large canvases (e.g. 150x150) export cleanly without trailing empty rows/cols
+    let boundRows = 1;
+    let boundCols = 1;
+    for (const c of draftCells) {
+      boundRows = Math.max(boundRows, Math.min(draftRows, c.row + (c.rowSpan || 1)));
+      boundCols = Math.max(boundCols, Math.min(draftCols, c.col + (c.colSpan || 1)));
+    }
+    if (draftCells.length === 0) {
+      boundRows = Math.min(draftRows, 12);
+      boundCols = Math.min(draftCols, 13);
+    }
+
+    const matrix: string[][] = Array.from({ length: boundRows }, () =>
+      Array.from({ length: boundCols }, () => '')
+    );
+
+    for (const cell of draftCells) {
+      if (cell.row < 0 || cell.col < 0 || cell.row >= boundRows || cell.col >= boundCols) continue;
+      const rSpan = Math.max(1, Math.min(boundRows - cell.row, cell.rowSpan || 1));
+      const cSpan = Math.max(1, Math.min(boundCols - cell.col, cell.colSpan || 1));
+
+      if (cell.kind === 'seat') {
+        const isOcc = Boolean(cell.assignedUserId || cell.assignedUserName);
+        const cellAssets = getAssetsForCell(cell);
+        const codeTag = cell.seatCode ? ` [${cell.seatCode}]` : '';
+        const assetTag = cellAssets.length > 0 ? ` (${summarizeUserAssets(cellAssets)})` : '';
+        matrix[cell.row][cell.col] = isOcc
+          ? `${cell.assignedUserName || 'Assigned'}${codeTag}${assetTag}`
+          : `Empty${codeTag}`;
+      } else {
+        const label = cell.label || ZONE_META[cell.kind].label;
+        if (cell.kind === 'wall') {
+          for (let r = cell.row; r < cell.row + rSpan; r++) {
+            for (let c = cell.col; c < cell.col + cSpan; c++) {
+              matrix[r][c] = label;
+            }
+          }
+        } else {
+          matrix[cell.row][cell.col] = label;
+        }
+      }
+    }
+
+    const lines: string[] = [];
+    lines.push(
+      [
+        'Floor Plan Visual Schema',
+        `${org?.name || 'Organization'} — ${activeBuilding.name} · ${activeFloor.name}`,
+        `Grid: ${boundRows} Rows x ${boundCols} Cols`,
+        `Occupied: ${floorStats.occupiedSeats}`,
+        `Empty: ${floorStats.vacantSeats}`,
+        `Assigned Assets: ${floorStats.assignedAssetCount}`,
+      ]
+        .map(escapeCsvCell)
+        .join(',')
+    );
+    lines.push('');
+
+    // Column Header Row (Row \ Col, C1, C2, ...)
+    const colHeader = ['Row \\ Col', ...Array.from({ length: boundCols }, (_, idx) => `C${idx + 1}`)];
+    lines.push(colHeader.map(escapeCsvCell).join(','));
+
+    // Visual 2D Matrix Rows
+    for (let r = 0; r < boundRows; r++) {
+      const rowValues = [`R${r + 1}`, ...matrix[r]];
+      lines.push(rowValues.map(escapeCsvCell).join(','));
+    }
+
+    // Compact Seated Employee & Inventory Reference below the visual map
+    const seatedCells = draftCells
+      .filter((c) => c.kind === 'seat' && (c.assignedUserId || c.assignedUserName))
+      .sort((a, b) => (a.seatCode || '').localeCompare(b.seatCode || ''));
+
+    if (seatedCells.length > 0) {
+      lines.push('');
+      lines.push('');
+      lines.push(
+        ['Desk Code', 'Grid Pos', 'Employee Name', 'Employee Code', 'Assigned Asset Count', 'Assigned IT Inventory']
+          .map(escapeCsvCell)
+          .join(',')
+      );
+      for (const cell of seatedCells) {
+        const emp = cell.assignedUserId ? usersById.get(cell.assignedUserId) : undefined;
+        const cellAssets = getAssetsForCell(cell);
+        lines.push(
+          [
+            cell.seatCode || `R${cell.row + 1}C${cell.col + 1}`,
+            `R${cell.row + 1}C${cell.col + 1}`,
+            cell.assignedUserName || '',
+            emp?.employeeCode || '',
+            String(cellAssets.length),
+            summarizeUserAssets(cellAssets) || 'None',
+          ]
+            .map(escapeCsvCell)
+            .join(',')
+        );
+      }
+    }
+
+    const bSlug = activeBuilding.name.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+    const fSlug = activeFloor.name.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+    const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `floor_schema_${bSlug}_${fSlug}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setFeedback({
+      type: 'success',
+      text: `Exported visual floor schema CSV for ${activeBuilding.name} · ${activeFloor.name} (${boundRows}×${boundCols}).`,
+    });
+  };
+
+  // Print Visual Floor Schema via sandbox-safe hidden iframe (exact colors & merged rooms)
+  const handlePrintFloorSchema = () => {
+    if (!activeBuilding || !activeFloor) return;
+    const org = organizations.find((o) => o.id === effectiveOrgId);
+
+    let boundRows = 1;
+    let boundCols = 1;
+    for (const c of draftCells) {
+      boundRows = Math.max(boundRows, Math.min(draftRows, c.row + (c.rowSpan || 1)));
+      boundCols = Math.max(boundCols, Math.min(draftCols, c.col + (c.colSpan || 1)));
+    }
+    if (draftCells.length === 0) {
+      boundRows = Math.min(draftRows, 12);
+      boundCols = Math.min(draftCols, 13);
+    }
+
+    const anchorMap = new Map<string, SeatingCell>();
+    const coveredSet = new Set<string>();
+    for (const cell of draftCells) {
+      if (cell.row < 0 || cell.col < 0 || cell.row >= boundRows || cell.col >= boundCols) continue;
+      anchorMap.set(`${cell.row}:${cell.col}`, cell);
+      const rSpan = Math.max(1, Math.min(boundRows - cell.row, cell.rowSpan || 1));
+      const cSpan = Math.max(1, Math.min(boundCols - cell.col, cell.colSpan || 1));
+      for (let r = cell.row; r < cell.row + rSpan; r++) {
+        for (let c = cell.col; c < cell.col + cSpan; c++) {
+          if (r !== cell.row || c !== cell.col) {
+            coveredSet.add(`${r}:${c}`);
+          }
+        }
+      }
+    }
+
+    const getPrintStyle = (cell: SeatingCell, isOcc: boolean): string => {
+      if (cell.kind === 'seat') {
+        return isOcc
+          ? 'background:#ffffff;color:#0f172a;border:1px solid #334155;'
+          : 'background:#fde047;color:#0f172a;border:1px solid #475569;';
+      }
+      if (cell.kind === 'custom_zone' && cell.customColor && /^#[0-9a-fA-F]{6}$/.test(cell.customColor)) {
+        const txt = getReadableTextColor(cell.customColor);
+        return `background:${cell.customColor};color:${txt};border:1px solid #334155;`;
+      }
+      switch (cell.kind) {
+        case 'meeting_cabin':
+          return 'background:#ffffff;color:#0f172a;border:1.5px solid #334155;';
+        case 'conference_room':
+          return 'background:#fde047;color:#0f172a;border:1.5px solid #334155;';
+        case 'entry':
+          return 'background:#f8fafc;color:#0f172a;border:1.5px solid #334155;';
+        case 'lift':
+          return 'background:#94a3b8;color:#0f172a;border:1.5px solid #334155;';
+        case 'server_room':
+          return 'background:#67e8f9;color:#0f172a;border:1.5px solid #0e7490;';
+        case 'pantry':
+          return 'background:#ffffff;color:#0f172a;border:1.5px solid #334155;';
+        case 'washroom_m':
+          return 'background:#2563eb;color:#ffffff;border:1.5px solid #1e3a8a;';
+        case 'washroom_f':
+          return 'background:#d946ef;color:#ffffff;border:1.5px solid #701a75;';
+        case 'wall':
+          return 'background:#dc2626;color:#ffffff;border:1.5px solid #7f1d1d;';
+        default:
+          return 'background:#e2e8f0;color:#0f172a;border:1px solid #475569;';
+      }
+    };
+
+    const compactFont = boundCols > 18 || boundRows > 18 ? '8px' : '10px';
+    const cellHeight = boundCols > 18 || boundRows > 18 ? '22px' : '32px';
+
+    let tableRowsHtml = '';
+    for (let r = 0; r < boundRows; r++) {
+      let rowCellsHtml = `<th class="rc-hdr">R${r + 1}</th>`;
+      for (let c = 0; c < boundCols; c++) {
+        const key = `${r}:${c}`;
+        if (coveredSet.has(key)) continue;
+        const cell = anchorMap.get(key);
+        if (!cell) {
+          rowCellsHtml += `<td class="aisle"></td>`;
+          continue;
+        }
+        const rSpan = Math.max(1, Math.min(boundRows - cell.row, cell.rowSpan || 1));
+        const cSpan = Math.max(1, Math.min(boundCols - cell.col, cell.colSpan || 1));
+        const spanAttrs = `${rSpan > 1 ? ` rowspan="${rSpan}"` : ''}${cSpan > 1 ? ` colspan="${cSpan}"` : ''}`;
+
+        if (cell.kind === 'seat') {
+          const isOcc = Boolean(cell.assignedUserId || cell.assignedUserName);
+          const cellAssets = getAssetsForCell(cell);
+          const style = getPrintStyle(cell, isOcc);
+          const mainLabel = isOcc ? escapeHtml(cell.assignedUserName || 'Assigned') : 'Empty';
+          const subParts: string[] = [];
+          if (cell.seatCode) subParts.push(escapeHtml(cell.seatCode));
+          if (isOcc && cellAssets.length > 0) subParts.push(`${cellAssets.length} IT`);
+          const subLine = subParts.length > 0 ? `<div class="sub">${subParts.join(' · ')}</div>` : '';
+          rowCellsHtml += `<td${spanAttrs} style="${style}" class="cell seat"><div class="lbl">${mainLabel}</div>${subLine}</td>`;
+        } else {
+          const style = getPrintStyle(cell, false);
+          const label = escapeHtml(cell.label || ZONE_META[cell.kind].label);
+          rowCellsHtml += `<td${spanAttrs} style="${style}" class="cell zone"><div class="lbl">${label}</div></td>`;
+        }
+      }
+      tableRowsHtml += `<tr>${rowCellsHtml}</tr>`;
+    }
+
+    const colHdrHtml =
+      `<th class="rc-hdr"></th>` +
+      Array.from({ length: boundCols }, (_, i) => `<th class="rc-hdr">C${i + 1}</th>`).join('');
+
+    const seatedCells = draftCells
+      .filter((c) => c.kind === 'seat' && (c.assignedUserId || c.assignedUserName))
+      .sort((a, b) => (a.seatCode || '').localeCompare(b.seatCode || ''));
+
+    const rosterHtml =
+      seatedCells.length > 0
+        ? `
+      <div class="roster-section">
+        <h2>Seated Employees &amp; Assigned IT Inventory (${seatedCells.length})</h2>
+        <table class="roster-table">
+          <thead>
+            <tr>
+              <th>Desk</th>
+              <th>Employee</th>
+              <th>Code</th>
+              <th>Assigned IT Inventory</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${seatedCells
+              .map((cell) => {
+                const emp = cell.assignedUserId ? usersById.get(cell.assignedUserId) : undefined;
+                const cellAssets = getAssetsForCell(cell);
+                return `<tr>
+                  <td class="mono">${escapeHtml(cell.seatCode || `R${cell.row + 1}C${cell.col + 1}`)}</td>
+                  <td><strong>${escapeHtml(cell.assignedUserName || '')}</strong></td>
+                  <td class="mono">${escapeHtml(emp?.employeeCode || '—')}</td>
+                  <td>${escapeHtml(summarizeUserAssets(cellAssets) || 'No IT assets assigned')}</td>
+                </tr>`;
+              })
+              .join('')}
+          </tbody>
+        </table>
+      </div>`
+        : '';
+
+    const printedAt = new Date().toLocaleString();
+    const html = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHtml(activeBuilding.name)} - ${escapeHtml(activeFloor.name)} Floor Schema</title>
+  <style>
+    @page { size: landscape; margin: 10mm; }
+    * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #0f172a; margin: 0; padding: 0; background: #ffffff; }
+    .hdr { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2px solid #0f172a; padding-bottom: 8px; margin-bottom: 10px; }
+    .hdr h1 { margin: 0; font-size: 16px; font-weight: 800; }
+    .hdr .meta { font-size: 11px; color: #475569; margin-top: 2px; }
+    .stats { display: flex; gap: 14px; font-size: 11px; font-weight: 600; }
+    .stats span strong { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    table.schema { width: 100%; border-collapse: collapse; table-layout: fixed; }
+    table.schema th.rc-hdr { font-size: 8px; font-family: ui-monospace, monospace; color: #64748b; background: #f8fafc; border: 1px solid #cbd5e1; padding: 2px; text-align: center; width: 22px; }
+    table.schema td.aisle { border: 1px solid #e2e8f0; background: #f8fafc; height: ${cellHeight}; }
+    table.schema td.cell { height: ${cellHeight}; text-align: center; vertical-align: middle; padding: 2px 3px; overflow: hidden; }
+    table.schema td.seat .lbl { font-size: ${compactFont}; font-weight: 700; line-height: 1.15; word-break: break-word; }
+    table.schema td.seat .sub { font-size: 7.5px; font-family: ui-monospace, monospace; color: #334155; margin-top: 1px; }
+    table.schema td.zone .lbl { font-size: ${compactFont}; font-weight: 800; line-height: 1.15; }
+    .legend { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; font-size: 9.5px; color: #334155; align-items: center; }
+    .lg-item { display: inline-flex; align-items: center; gap: 4px; }
+    .sw { width: 11px; height: 11px; display: inline-block; border: 1px solid #334155; }
+    .roster-section { margin-top: 16px; page-break-before: auto; }
+    .roster-section h2 { font-size: 12px; font-weight: 700; margin: 0 0 6px 0; }
+    table.roster-table { width: 100%; border-collapse: collapse; font-size: 9.5px; }
+    table.roster-table th, table.roster-table td { border: 1px solid #cbd5e1; padding: 4px 6px; text-align: left; }
+    table.roster-table th { background: #f1f5f9; font-weight: 700; }
+    table.roster-table tr { page-break-inside: avoid; }
+    .mono { font-family: ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+  <div class="hdr">
+    <div>
+      <h1>${escapeHtml(org?.name || 'Organization')} — ${escapeHtml(activeBuilding.name)} · ${escapeHtml(activeFloor.name)}</h1>
+      <div class="meta">Visual Seating &amp; Floor Plan Schema (${boundRows} Rows × ${boundCols} Columns) · Printed ${escapeHtml(printedAt)}</div>
+    </div>
+    <div class="stats">
+      <span>Capacity: <strong>${floorStats.capacity}</strong></span>
+      <span>Desks: <strong>${floorStats.placedSeats}</strong></span>
+      <span>Occupied: <strong>${floorStats.occupiedSeats}</strong></span>
+      <span>Empty: <strong>${floorStats.vacantSeats}</strong></span>
+      <span>Assigned Assets: <strong>${floorStats.assignedAssetCount}</strong></span>
+    </div>
+  </div>
+  <table class="schema">
+    <thead><tr>${colHdrHtml}</tr></thead>
+    <tbody>${tableRowsHtml}</tbody>
+  </table>
+  <div class="legend">
+    <span class="lg-item"><span class="sw" style="background:#ffffff;"></span>Occupied Seat</span>
+    <span class="lg-item"><span class="sw" style="background:#fde047;"></span>Empty Seat / Conference</span>
+    <span class="lg-item"><span class="sw" style="background:#94a3b8;"></span>Lift</span>
+    <span class="lg-item"><span class="sw" style="background:#67e8f9;"></span>Server Room</span>
+    <span class="lg-item"><span class="sw" style="background:#2563eb;"></span>Washroom (Men)</span>
+    <span class="lg-item"><span class="sw" style="background:#d946ef;"></span>Washroom (Women)</span>
+    <span class="lg-item"><span class="sw" style="background:#dc2626;"></span>Wall</span>
+  </div>
+  ${rosterHtml}
+</body>
+</html>`;
+
+    const iframe = document.createElement('iframe');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '0';
+    iframe.style.height = '0';
+    iframe.style.border = '0';
+    iframe.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(iframe);
+
+    const cleanup = () => {
+      if (iframe.parentNode) {
+        iframe.parentNode.removeChild(iframe);
+      }
+    };
+
+    const doc = iframe.contentDocument || iframe.contentWindow?.document;
+    if (!doc || !iframe.contentWindow) {
+      cleanup();
+      setFeedback({ type: 'error', text: 'Unable to open print preview in this browser.' });
+      return;
+    }
+
+    doc.open();
+    doc.write(html);
+    doc.close();
+
+    iframe.contentWindow.onafterprint = cleanup;
+    setTimeout(() => {
+      try {
+        iframe.contentWindow?.focus();
+        iframe.contentWindow?.print();
+      } finally {
+        setTimeout(cleanup, 2000);
+      }
+    }, 150);
+  };
+
+  // Active employees sorted with current organization first for Seat Inspector searchable dropdown
+  const selectableEmployees = useMemo(() => {
     return users
       .filter((u) => u.status !== 'suspended')
-      .filter((u) => {
-        if (!q) return true;
-        return (
-          u.name.toLowerCase().includes(q) ||
-          u.email.toLowerCase().includes(q) ||
-          (u.employeeCode || '').toLowerCase().includes(q)
-        );
-      })
       .sort((a, b) => {
-        const aSameOrg = a.organizationId === selectedOrgId ? 0 : 1;
-        const bSameOrg = b.organizationId === selectedOrgId ? 0 : 1;
+        const aSameOrg = a.organizationId === effectiveOrgId ? 0 : 1;
+        const bSameOrg = b.organizationId === effectiveOrgId ? 0 : 1;
         if (aSameOrg !== bSameOrg) return aSameOrg - bSameOrg;
         return a.name.localeCompare(b.name);
       });
-  }, [users, employeeSearch, selectedOrgId]);
+  }, [users, effectiveOrgId]);
 
   // Available / unassigned assets for quick assignment from seat inspector
   const assignableAssets = useMemo(() => {
@@ -1096,7 +1486,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
     }
   };
 
-  const activeOrg = organizations.find((o) => o.id === selectedOrgId);
+  const activeOrg = organizations.find((o) => o.id === effectiveOrgId);
 
   if (!canManage) {
     return (
@@ -1144,15 +1534,18 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
               </label>
               <select
                 id="seating-org-select"
-                value={selectedOrgId}
+                value={effectiveOrgId}
                 onChange={(e) => setSelectedOrgId(e.target.value)}
                 className="px-3 py-1.5 text-xs font-semibold bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500"
               >
-                {organizations.map((org) => (
-                  <option key={org.id} value={org.id}>
-                    {org.name} ({org.domain})
-                  </option>
-                ))}
+                {organizations.map((org) => {
+                  const orgBldgCount = buildings.filter((b) => b.organizationId === org.id).length;
+                  return (
+                    <option key={org.id} value={org.id}>
+                      {org.name} ({org.domain}){orgBldgCount > 0 ? ` · ${orgBldgCount} ${orgBldgCount === 1 ? 'building' : 'buildings'}` : ''}
+                    </option>
+                  );
+                })}
               </select>
             </div>
 
@@ -1177,14 +1570,37 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            {activeBuilding && activeFloor && (
+              <>
+                <button
+                  type="button"
+                  onClick={handlePrintFloorSchema}
+                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+                  title="Print visual floor plan diagram (or Save as PDF)"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  Print Schema
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportFloorSchemaCsv}
+                  className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+                  title="Export 2D visual floor schema grid as CSV for Excel / Google Sheets"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  Export Schema CSV
+                </button>
+              </>
+            )}
             {activeBuilding && (
               <button
                 type="button"
                 onClick={handleExportSeatingCsv}
                 className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+                title="Export tabular seating & assigned IT inventory roster as CSV"
               >
                 <Download className="w-3.5 h-3.5" />
-                Export CSV
+                Export Roster CSV
               </button>
             )}
             {canManage && (
@@ -1989,27 +2405,17 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                           )}
 
                           {canManage && (
-                            <div className="space-y-1.5 pt-1">
-                              <input
-                                type="text"
-                                value={employeeSearch}
-                                onChange={(e) => setEmployeeSearch(e.target.value)}
-                                placeholder="Filter employees by name or code..."
-                                className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                            <div className="pt-1">
+                              <SearchableEmployeeSelect
+                                users={selectableEmployees}
+                                selectedUserId={selectedCell.assignedUserId || ''}
+                                onSelect={(user) => handleAssignUserToSeat(user ? user.id : '')}
+                                allowUnassigned={true}
+                                unassignedLabel="Empty Seat (Unassigned)"
+                                unassignedSublabel="Mark this desk as vacant / available"
+                                align="right"
+                                placeholder="Search user by name, email, code..."
                               />
-                              <select
-                                value={selectedCell.assignedUserId || ''}
-                                onChange={(e) => handleAssignUserToSeat(e.target.value)}
-                                className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
-                              >
-                                <option value="">— Empty Seat (Unassigned) —</option>
-                                {filteredEmployees.map((u) => (
-                                  <option key={u.id} value={u.id}>
-                                    {u.name}
-                                    {u.employeeCode ? ` (${u.employeeCode})` : ''} — {u.role}
-                                  </option>
-                                ))}
-                              </select>
                             </div>
                           )}
                         </div>

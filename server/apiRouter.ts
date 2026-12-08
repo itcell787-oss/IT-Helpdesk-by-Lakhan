@@ -1766,12 +1766,16 @@ apiRouter.delete('/organizations/:id', (req: Request, res: Response) => {
     db.set('tickets', updatedTickets);
   }
 
-  // Re-point non-superadmin users from deleted org to Unspecified
+  // Re-point non-superadmin users from deleted org to Unspecified, and re-point superadmin to an active remaining org
+  const fallbackActiveOrg = remaining.find((o) => o.status !== 'suspended') || remaining[0];
   const allUsers = db.get('users') || [];
   let updatedUsersCount = 0;
   const updatedUsers = allUsers.map((u) => {
-    if (u.organizationId === id && u.role !== 'superadmin') {
+    if (u.organizationId === id) {
       updatedUsersCount += 1;
+      if (u.role === 'superadmin' && fallbackActiveOrg) {
+        return { ...u, organizationId: fallbackActiveOrg.id };
+      }
       return { ...u, organizationId: UNSPECIFIED_ORG_ID };
     }
     return u;

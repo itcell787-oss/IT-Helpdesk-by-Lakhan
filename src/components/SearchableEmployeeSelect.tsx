@@ -8,6 +8,9 @@ interface SearchableEmployeeSelectProps {
   onSelect: (user: User | null) => void;
   disabled?: boolean;
   allowUnassigned?: boolean;
+  unassignedLabel?: string;
+  unassignedSublabel?: string;
+  align?: 'left' | 'right';
   placeholder?: string;
   className?: string;
   id?: string;
@@ -19,7 +22,10 @@ export const SearchableEmployeeSelect: React.FC<SearchableEmployeeSelectProps> =
   onSelect,
   disabled = false,
   allowUnassigned = true,
-  placeholder = 'Search employee by name, email, title...',
+  unassignedLabel = 'Unassigned (In Pool / Available)',
+  unassignedSublabel = 'Device available in inventory pool for reissue',
+  align = 'left',
+  placeholder = 'Search employee by name, email, code...',
   className = '',
   id,
 }) => {
@@ -58,10 +64,12 @@ export const SearchableEmployeeSelect: React.FC<SearchableEmployeeSelectProps> =
       .filter((u) => {
         const nameMatch = u.name.toLowerCase().includes(q);
         const emailMatch = u.email.toLowerCase().includes(q);
+        const codeMatch = u.employeeCode ? u.employeeCode.toLowerCase().includes(q) : false;
         const titleMatch = u.title ? u.title.toLowerCase().includes(q) : false;
         const idMatch = u.id.toLowerCase().includes(q);
         const deptMatch = u.departmentId ? u.departmentId.toLowerCase().includes(q) : false;
-        return nameMatch || emailMatch || titleMatch || idMatch || deptMatch;
+        const roleMatch = u.role ? u.role.toLowerCase().includes(q) : false;
+        return nameMatch || emailMatch || codeMatch || titleMatch || idMatch || deptMatch || roleMatch;
       })
       .slice(0, 50);
   }, [users, searchQuery]);
@@ -74,8 +82,11 @@ export const SearchableEmployeeSelect: React.FC<SearchableEmployeeSelectProps> =
       (u) =>
         u.name.toLowerCase().includes(q) ||
         u.email.toLowerCase().includes(q) ||
+        (u.employeeCode && u.employeeCode.toLowerCase().includes(q)) ||
         (u.title && u.title.toLowerCase().includes(q)) ||
-        u.id.toLowerCase().includes(q)
+        u.id.toLowerCase().includes(q) ||
+        (u.departmentId && u.departmentId.toLowerCase().includes(q)) ||
+        (u.role && u.role.toLowerCase().includes(q))
     ).length;
   }, [users, searchQuery]);
 
@@ -146,8 +157,8 @@ export const SearchableEmployeeSelect: React.FC<SearchableEmployeeSelectProps> =
               <div className="w-6 h-6 rounded-full bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 flex items-center justify-center shrink-0">
                 <UserMinus className="w-3.5 h-3.5" />
               </div>
-              <span className="font-semibold text-slate-500 dark:text-slate-400 italic">
-                Unassigned (In Pool / Available)
+              <span className="font-semibold text-slate-500 dark:text-slate-400 italic truncate">
+                {unassignedLabel}
               </span>
             </>
           )}
@@ -164,9 +175,9 @@ export const SearchableEmployeeSelect: React.FC<SearchableEmployeeSelectProps> =
       {isOpen && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className={`absolute left-0 ${
+          className={`absolute ${align === 'right' ? 'right-0' : 'left-0'} ${
             openUpward ? 'bottom-full mb-1.5' : 'top-full mt-1.5'
-          } w-full min-w-[320px] max-w-[420px] z-[9999] bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/20 rounded-2xl shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-100`}
+          } w-full min-w-[280px] max-w-[400px] z-[9999] bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/20 rounded-2xl shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-100`}
           style={{
             boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.3), 0 10px 10px -5px rgba(0, 0, 0, 0.2)',
           }}
@@ -225,9 +236,9 @@ export const SearchableEmployeeSelect: React.FC<SearchableEmployeeSelectProps> =
                     <UserMinus className="w-4 h-4" />
                   </div>
                   <div>
-                    <span className="block font-bold">Unassigned (In Pool / Available)</span>
+                    <span className="block font-bold">{unassignedLabel}</span>
                     <span className="text-[10px] text-slate-500 dark:text-slate-400 font-normal">
-                      Device available in inventory pool for reissue
+                      {unassignedSublabel}
                     </span>
                   </div>
                 </div>
