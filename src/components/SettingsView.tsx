@@ -4744,8 +4744,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           {/* Super Admin SLA Policy Edit Modal */}
           {editingSlaPolicy && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
-              <div className="w-full max-w-lg neu-modal p-6 rounded-2xl border border-cyan-500/40 shadow-2xl space-y-4">
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
+              <div className="w-full max-w-lg max-h-[90vh] overflow-y-auto custom-scrollbar neu-modal p-6 rounded-2xl border border-cyan-500/40 shadow-2xl space-y-4">
                 <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-white/10">
                   <div className="flex items-center gap-2.5">
                     <div className="p-2 rounded-xl bg-cyan-500/10 text-cyan-600 dark:text-cyan-400 border border-cyan-500/20">
@@ -5798,14 +5798,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* Modal: Create or Edit User (Admin Management)                */}
       {/* ============================================================= */}
       {showUserModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
-          <div className="w-full max-w-md neu-modal p-6 rounded-2xl border border-slate-200 dark:border-white/15 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto custom-scrollbar">
-            <div className="flex items-center gap-2.5 text-slate-900 dark:text-white font-bold text-base pb-3 border-b border-slate-200 dark:border-white/10">
-              <UserPlus className="w-5 h-5 text-cyan-600 dark:text-cyan-400" />
-              {editingUserId ? 'Edit User Profile & Role' : 'Register New User'}
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
+          <div className="w-full max-w-md max-h-[90vh] flex flex-col overflow-hidden neu-modal rounded-2xl border border-slate-200 dark:border-white/15 shadow-2xl">
+            <div className="shrink-0 flex items-center justify-between gap-2.5 px-6 pt-5 pb-3 border-b border-slate-200 dark:border-white/10">
+              <div className="flex items-center gap-2.5 text-slate-900 dark:text-white font-bold text-base">
+                <UserPlus className="w-5 h-5 text-cyan-600 dark:text-cyan-400" />
+                {editingUserId ? 'Edit User Profile & Role' : 'Register New User'}
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowUserModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                aria-label="Close user modal"
+              >
+                ✕
+              </button>
             </div>
 
-            <form onSubmit={handleSaveUserForm} className="space-y-3">
+            <form onSubmit={handleSaveUserForm} className="flex flex-col flex-1 min-h-0 overflow-hidden">
+              <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar px-6 py-4 space-y-3">
               <div>
                 <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1">
                   Full Name *
@@ -6211,7 +6222,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               )}
 
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200 dark:border-white/10">
+              </div>
+
+              <div className="shrink-0 flex items-center justify-end gap-2 px-6 py-3.5 border-t border-slate-200 dark:border-white/10 bg-white/80 dark:bg-slate-950/60">
                 <button
                   type="button"
                   onClick={() => setShowUserModal(false)}
@@ -6233,8 +6246,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* Modal: Superadmin Reset Password of Everyone */}
       {resetUserTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
-          <div className="w-full max-w-md neu-modal p-6 rounded-2xl border border-amber-300 dark:border-amber-500/30 space-y-4 shadow-2xl">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
+          <div className="w-full max-w-md max-h-[90vh] overflow-y-auto custom-scrollbar neu-modal p-6 rounded-2xl border border-amber-300 dark:border-amber-500/30 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-white/10">
               <div className="flex items-center gap-2.5">
                 <div className="p-2 rounded-xl bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20">
@@ -6349,9 +6362,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* Modal: Superadmin Manage Admin Privileges & Access Level      */}
       {/* ============================================================= */}
       {privilegeUser && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
-          <div className="w-full max-w-lg neu-modal p-6 rounded-2xl border border-indigo-300 dark:border-indigo-500/30 space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-white/10">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
+          <div className="w-full max-w-lg max-h-[90vh] flex flex-col overflow-hidden neu-modal rounded-2xl border border-indigo-300 dark:border-indigo-500/30 shadow-2xl">
+            <div className="shrink-0 flex items-center justify-between px-6 pt-5 pb-3 border-b border-slate-200 dark:border-white/10">
               <div className="flex items-center gap-2.5">
                 <div className="p-2 rounded-xl bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-500/20">
                   <KeyRound className="w-5 h-5" />
@@ -6369,13 +6382,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 type="button"
                 onClick={() => setPrivilegeUser(null)}
                 className="p-1 rounded-lg text-slate-400 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                aria-label="Close privileges modal"
               >
                 ✕
               </button>
             </div>
 
-            <form onSubmit={handleSavePrivileges} className="space-y-3.5">
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-white/10 space-y-2.5">
+            <form onSubmit={handleSavePrivileges} className="flex flex-col flex-1 min-h-0 overflow-hidden">
+              <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar px-6 py-4 space-y-3.5">
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-white/10 space-y-2.5">
                 <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                   Granular Privilege Flags
                 </div>
@@ -6554,9 +6569,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </label>
                   </div>
                 </div>
+                </div>
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-white/10">
+              <div className="shrink-0 flex items-center justify-end gap-2 px-6 py-3.5 border-t border-slate-200 dark:border-white/10 bg-white/80 dark:bg-slate-950/60">
                 <button
                   type="button"
                   onClick={() => setPrivilegeUser(null)}

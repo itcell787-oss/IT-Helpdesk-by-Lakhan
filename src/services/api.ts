@@ -547,6 +547,30 @@ export const api = {
     });
   },
 
+  async deleteApproval(id: string): Promise<{ success: boolean; deletedId: string }> {
+    return request(`/api/approvals/${id}`, {
+      method: 'DELETE',
+    });
+  },
+
+  async bulkApprovalAction(
+    ids: string[],
+    action: 'approve' | 'reject' | 'delete',
+    notes?: string
+  ): Promise<{
+    success: boolean;
+    action: 'approve' | 'reject' | 'delete';
+    processedCount: number;
+    skippedCount: number;
+    processedIds: string[];
+    updatedApprovals: ApprovalRequest[];
+  }> {
+    return request('/api/approvals/bulk-action', {
+      method: 'POST',
+      body: JSON.stringify({ ids, action, notes }),
+    });
+  },
+
   // Custom Fields & SLAs & Rules
   async getCustomFields(): Promise<CustomFieldDefinition[]> {
     return request('/api/custom-fields');

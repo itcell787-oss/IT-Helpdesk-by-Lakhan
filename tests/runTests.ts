@@ -2335,6 +2335,160 @@ async function runTestSuite() {
 
   await testSeatingBuildingsAndFloorPlans();
 
+  // =========================================================
+  // TEST 22: Management Approvals Queue (Mark/Select, Bulk Approve/Reject/Delete, Single Delete & RBAC)
+  // =========================================================
+  const testApprovalsQueueBulkActionsAndDelete = async () => {
+    console.log('\n--- 22. Management Approvals Queue Bulk Actions & Delete Tests ---');
+    const expressApp = express();
+    expressApp.use(express.json());
+    expressApp.use('/api', apiRouter);
+
+    const server = await new Promise<import('http').Server>((resolve) => {
+      const s = expressApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 3000;
+      const baseUrl = `http://127.0.0.1:${port}`;
+
+      const superadmin = (db.get('users') || []).find((u) => u.role === 'superadmin');
+      const requester = (db.get('users') || []).find((u) => u.role === 'requester');
+      assert('Found superadmin and requester for approvals queue tests', Boolean(superadmin && requester));
+      if (!superadmin || !requester) return;
+
+      const now = new Date().toISOString();
+      const seededApprovals = [
+        {
+          id: 'appr-bulk-1',
+          ticketId: 'ITL-BULK-1',
+          catalogItemId: 'cat-bulk-1',
+          catalogItemTitle: 'Laptop Upgrade Request',
+          requesterId: requester.id,
+          requesterName: requester.name,
+          approverRole: 'manager' as const,
+          status: 'pending' as const,
+          createdAt: now,
+        },
+        {
+          id: 'appr-bulk-2',
+          ticketId: 'ITL-BULK-2',
+          catalogItemId: 'cat-bulk-2',
+          catalogItemTitle: 'Dual Monitor Stand',
+          requesterId: requester.id,
+          requesterName: requester.name,
+          approverRole: 'manager' as const,
+          status: 'pending' as const,
+          createdAt: now,
+        },
+        {
+          id: 'appr-bulk-3',
+          ticketId: 'ITL-BULK-3',
+          catalogItemId: 'cat-bulk-3',
+          catalogItemTitle: 'VPN Split Tunnel Access',
+          requesterId: requester.id,
+          requesterName: requester.name,
+          approverRole: 'manager' as const,
+          status: 'pending' as const,
+          createdAt: now,
+        },
+      ];
+      db.set('approvalRequests', [...seededApprovals, ...(db.get('approvalRequests') || [])]);
+
+      // 1. Unauthenticated & requester cannot bulk-action or delete
+      const unauthBulk = await fetch(`${baseUrl}/api/approvals/bulk-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: ['appr-bulk-1'], action: 'approve' }),
+      });
+      assert('Unauthenticated POST /api/approvals/bulk-action returns 401', unauthBulk.status === 401);
+
+      const reqBulk = await fetch(`${baseUrl}/api/approvals/bulk-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': requester.id },
+        body: JSON.stringify({ ids: ['appr-bulk-1'], action: 'approve' }),
+      });
+      assert('Requester cannot execute POST /api/approvals/bulk-action (403)', reqBulk.status === 403);
+
+      const reqDelete = await fetch(`${baseUrl}/api/approvals/appr-bulk-1`, {
+        method: 'DELETE',
+        headers: { 'x-user-id': requester.id },
+      });
+      assert('Requester cannot DELETE /api/approvals/:id (403)', reqDelete.status === 403);
+
+      // 2. Superadmin bulk-approves two marked pending approvals
+      const bulkApproveRes = await fetch(`${baseUrl}/api/approvals/bulk-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          ids: ['appr-bulk-1', 'appr-bulk-2'],
+          action: 'approve',
+          notes: 'Batch approved for Q4 budget',
+        }),
+      });
+      const bulkApproveJson = (await bulkApproveRes.json()) as any;
+      assert(
+        'Superadmin can bulk-approve multiple marked pending approvals',
+        bulkApproveRes.status === 200 &&
+          bulkApproveJson.processedCount === 2 &&
+          bulkApproveJson.updatedApprovals?.every((a: any) => a.status === 'approved')
+      );
+
+      // 3. Superadmin bulk-rejects remaining pending approval (already-approved ID is skipped cleanly)
+      const bulkRejectRes = await fetch(`${baseUrl}/api/approvals/bulk-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          ids: ['appr-bulk-1', 'appr-bulk-3'],
+          action: 'reject',
+          notes: 'Deferred until security review',
+        }),
+      });
+      const bulkRejectJson = (await bulkRejectRes.json()) as any;
+      assert(
+        'Bulk reject processes pending items and skips already-decided items cleanly',
+        bulkRejectRes.status === 200 &&
+          bulkRejectJson.processedCount === 1 &&
+          bulkRejectJson.skippedCount === 1 &&
+          bulkRejectJson.updatedApprovals?.[0]?.id === 'appr-bulk-3' &&
+          bulkRejectJson.updatedApprovals?.[0]?.status === 'rejected'
+      );
+
+      // 4. Superadmin deletes a single approval request
+      const singleDelRes = await fetch(`${baseUrl}/api/approvals/appr-bulk-1`, {
+        method: 'DELETE',
+        headers: { 'x-user-id': superadmin.id },
+      });
+      assert(
+        'Superadmin can delete a single approval request cleanly',
+        singleDelRes.status === 200 &&
+          !(db.get('approvalRequests') || []).some((a) => a.id === 'appr-bulk-1')
+      );
+
+      // 5. Superadmin bulk-deletes remaining marked approvals
+      const bulkDelRes = await fetch(`${baseUrl}/api/approvals/bulk-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          ids: ['appr-bulk-2', 'appr-bulk-3'],
+          action: 'delete',
+        }),
+      });
+      const bulkDelJson = (await bulkDelRes.json()) as any;
+      assert(
+        'Superadmin can bulk-delete marked approval requests cleanly',
+        bulkDelRes.status === 200 &&
+          bulkDelJson.processedCount === 2 &&
+          !(db.get('approvalRequests') || []).some((a) => a.id === 'appr-bulk-2' || a.id === 'appr-bulk-3')
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  };
+
+  await testApprovalsQueueBulkActionsAndDelete();
+
   try {
     fs.copyFileSync('data/database.seed.json', 'data/database.json');
     if (fs.existsSync('data/database.json.bak')) {

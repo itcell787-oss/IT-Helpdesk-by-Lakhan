@@ -1098,7 +1098,42 @@ export default function App() {
       showToast(`Request ${status.toUpperCase()} successfully.`);
       loadData();
     } catch (err: any) {
-      alert(err.message);
+      showToast(err.message || 'Failed to record approval decision.');
+    }
+  };
+
+  const handleDeleteApproval = async (id: string) => {
+    try {
+      await api.deleteApproval(id);
+      setApprovals((prev) => prev.filter((a) => a.id !== id));
+      showToast('Approval request deleted from queue.');
+      loadData();
+    } catch (err: any) {
+      showToast(err.message || 'Failed to delete approval request.');
+    }
+  };
+
+  const handleBulkApprovalAction = async (
+    ids: string[],
+    action: 'approve' | 'reject' | 'delete',
+    notes?: string
+  ) => {
+    try {
+      const result = await api.bulkApprovalAction(ids, action, notes);
+      if (action === 'delete') {
+        const deletedSet = new Set(result.processedIds);
+        setApprovals((prev) => prev.filter((a) => !deletedSet.has(a.id)));
+        showToast(`Deleted ${result.processedCount} approval request${result.processedCount === 1 ? '' : 's'}.`);
+      } else {
+        const updatedMap = new Map(result.updatedApprovals.map((a) => [a.id, a]));
+        setApprovals((prev) => prev.map((a) => updatedMap.get(a.id) || a));
+        const verb = action === 'approve' ? 'Approved' : 'Rejected';
+        const skippedNote = result.skippedCount > 0 ? ` (${result.skippedCount} skipped)` : '';
+        showToast(`${verb} ${result.processedCount} request${result.processedCount === 1 ? '' : 's'}${skippedNote}.`);
+      }
+      loadData();
+    } catch (err: any) {
+      showToast(err.message || 'Failed to complete bulk approval action.');
     }
   };
 
@@ -1783,7 +1818,10 @@ export default function App() {
             {currentUser && activeView === 'approvals' && (
               <ApprovalsView
                 approvals={approvals}
+                currentUser={currentUser}
                 onDecideApproval={handleDecideApproval}
+                onDeleteApproval={handleDeleteApproval}
+                onBulkApprovalAction={handleBulkApprovalAction}
                 onSelectTicket={handleSelectTicket}
               />
             )}

@@ -3976,9 +3976,40 @@ apiRouter.get('/approvals', (req: Request, res: Response) => {
   res.json(approvals);
 });
 
+function canActorManageApprovals(actor?: User | null): boolean {
+  if (!actor || actor.role === 'requester') return false;
+  if (actor.role === 'superadmin') return true;
+  if (actor.privileges?.canManageApprovals === true) return true;
+  if ((actor.role === 'admin' || actor.role === 'manager') && actor.privileges?.canManageApprovals !== false) {
+    return true;
+  }
+  return false;
+}
+
+function canActorAccessApproval(actor: User, approval: ApprovalRequest): boolean {
+  if (actor.role === 'superadmin' || actor.role === 'admin') return true;
+  if (actor.privileges?.canManageApprovals === true && actor.role !== 'manager') return true;
+  if (actor.role === 'manager') {
+    return (
+      !approval.approverId ||
+      approval.approverId === actor.id ||
+      (Boolean(approval.approverEmail) &&
+        Boolean(actor.email) &&
+        approval.approverEmail!.toLowerCase() === actor.email.toLowerCase())
+    );
+  }
+  return false;
+}
+
 apiRouter.post('/approvals/:id/decide', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor) return res.status(401).json({ error: 'Authentication required to decide approval requests.' });
+  if (!canActorManageApprovals(actor)) {
+    return res.status(403).json({ error: 'Manage Approval Requests permission is required.' });
+  }
+
   const { id } = req.params;
-  const { status, notes } = req.body;
+  const { status, notes } = req.body || {};
   if (status !== 'approved' && status !== 'rejected') {
     return res.status(400).json({ error: 'Decision status must be "approved" or "rejected".' });
   }
@@ -3986,17 +4017,155 @@ apiRouter.post('/approvals/:id/decide', (req: Request, res: Response) => {
   const approvals = db.get('approvalRequests') || [];
   const idx = approvals.findIndex(a => a.id === id);
   if (idx === -1) return res.status(404).json({ error: 'Approval request not found' });
+  if (!canActorAccessApproval(actor, approvals[idx])) {
+    return res.status(403).json({ error: 'You are not authorized to decide this approval request.' });
+  }
 
-  const actor = getOptionalActor(req) || getActor(req);
+  const safeNotes = typeof notes === 'string' ? notes.slice(0, 2000) : undefined;
   const { approval } = applyApprovalDecision({
     approvalIndex: idx,
     decision: status,
     actor,
-    notes,
+    notes: safeNotes,
     decidedVia: 'portal',
   });
 
   res.json(approval);
+});
+
+apiRouter.delete('/approvals/:id', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor) return res.status(401).json({ error: 'Authentication required to delete approval requests.' });
+  if (!canActorManageApprovals(actor)) {
+    return res.status(403).json({ error: 'Manage Approval Requests permission is required.' });
+  }
+
+  const { id } = req.params;
+  const approvals = db.get('approvalRequests') || [];
+  const idx = approvals.findIndex((a) => a.id === id);
+  if (idx === -1) return res.status(404).json({ error: 'Approval request not found' });
+
+  const target = approvals[idx];
+  if (!canActorAccessApproval(actor, target)) {
+    return res.status(403).json({ error: 'You are not authorized to delete this approval request.' });
+  }
+
+  const remaining = approvals.filter((a) => a.id !== id);
+  db.set('approvalRequests', remaining);
+
+  logAudit(
+    actor,
+    'approval.deleted',
+    'ticket',
+    target.ticketId,
+    `Deleted approval request ${target.id} ("${target.catalogItemTitle}", status: ${target.status}) from Management Approvals Queue.`
+  );
+
+  res.json({ success: true, deletedId: id });
+});
+
+apiRouter.post('/approvals/bulk-action', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor) return res.status(401).json({ error: 'Authentication required for bulk approval actions.' });
+  if (!canActorManageApprovals(actor)) {
+    return res.status(403).json({ error: 'Manage Approval Requests permission is required.' });
+  }
+
+  const { ids, action, notes } = req.body || {};
+  if (!Array.isArray(ids) || ids.length === 0) {
+    return res.status(400).json({ error: 'Please select at least one approval request.' });
+  }
+  if (ids.length > 200) {
+    return res.status(400).json({ error: 'Bulk action is limited to 200 approval requests at a time.' });
+  }
+  if (action !== 'approve' && action !== 'reject' && action !== 'delete') {
+    return res.status(400).json({ error: 'Action must be "approve", "reject", or "delete".' });
+  }
+
+  const uniqueIds = Array.from(
+    new Set(ids.filter((v): v is string => typeof v === 'string' && v.trim().length > 0))
+  );
+  if (uniqueIds.length === 0) {
+    return res.status(400).json({ error: 'No valid approval IDs provided.' });
+  }
+
+  const safeNotes = typeof notes === 'string' ? notes.slice(0, 2000) : undefined;
+  const processedIds: string[] = [];
+  const updatedApprovals: ApprovalRequest[] = [];
+  let skippedCount = 0;
+
+  if (action === 'delete') {
+    const approvals = db.get('approvalRequests') || [];
+    const toDeleteSet = new Set<string>();
+    const deletedItems: ApprovalRequest[] = [];
+
+    for (const id of uniqueIds) {
+      const target = approvals.find((a) => a.id === id);
+      if (!target || !canActorAccessApproval(actor, target)) {
+        skippedCount += 1;
+        continue;
+      }
+      toDeleteSet.add(id);
+      deletedItems.push(target);
+      processedIds.push(id);
+    }
+
+    if (toDeleteSet.size > 0) {
+      db.set(
+        'approvalRequests',
+        approvals.filter((a) => !toDeleteSet.has(a.id))
+      );
+      logAudit(
+        actor,
+        'approval.bulk_deleted',
+        'ticket',
+        'approvals-queue',
+        `Bulk deleted ${deletedItems.length} approval request(s): ${deletedItems.map((d) => `${d.ticketId} (${d.id})`).slice(0, 10).join(', ')}${deletedItems.length > 10 ? '...' : ''}.`
+      );
+    }
+
+    return res.json({
+      success: true,
+      action,
+      processedCount: processedIds.length,
+      skippedCount,
+      processedIds,
+      updatedApprovals: [],
+    });
+  }
+
+  const decision: 'approved' | 'rejected' = action === 'approve' ? 'approved' : 'rejected';
+  for (const id of uniqueIds) {
+    const approvals = db.get('approvalRequests') || [];
+    const idx = approvals.findIndex((a) => a.id === id);
+    if (idx === -1) {
+      skippedCount += 1;
+      continue;
+    }
+    const target = approvals[idx];
+    if (target.status !== 'pending' || !canActorAccessApproval(actor, target)) {
+      skippedCount += 1;
+      continue;
+    }
+    const { approval } = applyApprovalDecision({
+      approvalIndex: idx,
+      decision,
+      actor,
+      notes: safeNotes,
+      decidedVia: 'portal',
+    });
+    processedIds.push(id);
+    updatedApprovals.push(approval);
+  }
+
+  res.json({
+    success: true,
+    action,
+    processedCount: processedIds.length,
+    skippedCount,
+    processedIds,
+    updatedApprovals,
+  });
 });
 
 // Interactive Email One-Click Approve / Reject Action Handler
