@@ -83,6 +83,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
       if (Array.isArray(userPrivileges.allowedViews)) return userPrivileges.allowedViews.includes('reports');
       return defaultPermitted;
     }
+    if (viewKey === 'seating-plans') {
+      if (userPrivileges.canManageSeating === true) return true;
+      if (userPrivileges.canViewSeating !== undefined) return userPrivileges.canViewSeating;
+      if (Array.isArray(userPrivileges.allowedViews)) return userPrivileges.allowedViews.includes('seating-plans');
+      if (userPrivileges.canManageSeating !== undefined) return userPrivileges.canManageSeating;
+      return defaultPermitted;
+    }
 
     if (Array.isArray(userPrivileges.allowedViews)) {
       return userPrivileges.allowedViews.includes(viewKey);
@@ -225,7 +232,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <div className="space-y-1.5">
             {isViewPermitted('approvals', userRole !== 'inventory_manager' && userRole !== 'requester') && navItem('approvals', 'Approvals Queue', <ShieldAlert className="w-4 h-4" />, ticketCounts?.pendingApprovals, 'bg-indigo-100 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-300 border border-indigo-300 dark:border-indigo-800/50')}
             {isViewPermitted('assets', true) && navItem('assets', 'IT Assets & Inventory', <Server className="w-4 h-4" />)}
-            {(userRole === 'superadmin' || userRole === 'admin') && navItem('seating-plans', 'Seating & Floor Plans', <LayoutGrid className="w-4 h-4" />)}
+            {isViewPermitted('seating-plans', userRole === 'superadmin' || userRole === 'admin') && navItem('seating-plans', 'Seating & Floor Plans', <LayoutGrid className="w-4 h-4" />)}
             {navItem('catalog', 'Service Catalog', <Grid className="w-4 h-4" />)}
             {navItem('kb', 'Knowledge Base', <BookOpen className="w-4 h-4" />)}
             {isViewPermitted('reports', userRole === 'superadmin' || userRole === 'admin' || userRole === 'technician') && navItem('reports', 'Reports & SLA Metrics', <BarChart3 className="w-4 h-4" />)}

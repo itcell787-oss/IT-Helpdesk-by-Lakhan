@@ -738,15 +738,38 @@ apiRouter.patch('/users/:id/privileges', (req: Request, res: Response) => {
     canManageAssets: true,
     canManageKnowledgeBase: users[idx].role === 'admin' || users[idx].role === 'superadmin',
     canManageApprovals: users[idx].role === 'manager' || users[idx].role === 'admin' || users[idx].role === 'superadmin',
+    canManageSeating: users[idx].role === 'admin' || users[idx].role === 'superadmin',
+    canViewSeating: users[idx].role === 'admin' || users[idx].role === 'superadmin',
   };
+
+  const body = req.body || {};
+  const VALID_ALLOWED_VIEWS = ['dashboard', 'tickets', 'assets', 'approvals', 'reports', 'seating-plans'];
+  const sanitizedPatch: Partial<User['privileges']> = {};
+  if (typeof body.canManageTickets === 'boolean') sanitizedPatch.canManageTickets = body.canManageTickets;
+  if (typeof body.canDeleteTickets === 'boolean') sanitizedPatch.canDeleteTickets = body.canDeleteTickets;
+  if (typeof body.canManageAssets === 'boolean') sanitizedPatch.canManageAssets = body.canManageAssets;
+  if (typeof body.canManageKnowledgeBase === 'boolean') sanitizedPatch.canManageKnowledgeBase = body.canManageKnowledgeBase;
+  if (typeof body.canManageApprovals === 'boolean') sanitizedPatch.canManageApprovals = body.canManageApprovals;
+  if (typeof body.canManageSeating === 'boolean') sanitizedPatch.canManageSeating = body.canManageSeating;
+  if (typeof body.canViewDashboard === 'boolean') sanitizedPatch.canViewDashboard = body.canViewDashboard;
+  if (typeof body.canViewTickets === 'boolean') sanitizedPatch.canViewTickets = body.canViewTickets;
+  if (typeof body.canViewAssets === 'boolean') sanitizedPatch.canViewAssets = body.canViewAssets;
+  if (typeof body.canViewApprovals === 'boolean') sanitizedPatch.canViewApprovals = body.canViewApprovals;
+  if (typeof body.canViewReports === 'boolean') sanitizedPatch.canViewReports = body.canViewReports;
+  if (typeof body.canViewSeating === 'boolean') sanitizedPatch.canViewSeating = body.canViewSeating;
+  if (Array.isArray(body.allowedViews)) {
+    sanitizedPatch.allowedViews = body.allowedViews.filter(
+      (v: unknown): v is string => typeof v === 'string' && VALID_ALLOWED_VIEWS.includes(v)
+    );
+  }
 
   users[idx].privileges = {
     ...currentPrivileges,
-    ...req.body,
+    ...sanitizedPatch,
   };
 
   db.set('users', users);
-  logAudit(actor, 'user.privileges_updated', 'user', id, `Updated access privileges for ${users[idx].name} (${users[idx].role}): Tickets=${users[idx].privileges?.canManageTickets}, Del=${users[idx].privileges?.canDeleteTickets}, Assets=${users[idx].privileges?.canManageAssets}, KB=${users[idx].privileges?.canManageKnowledgeBase}, Approvals=${users[idx].privileges?.canManageApprovals}`);
+  logAudit(actor, 'user.privileges_updated', 'user', id, `Updated access privileges for ${users[idx].name} (${users[idx].role}): Tickets=${users[idx].privileges?.canManageTickets}, Del=${users[idx].privileges?.canDeleteTickets}, Assets=${users[idx].privileges?.canManageAssets}, KB=${users[idx].privileges?.canManageKnowledgeBase}, Approvals=${users[idx].privileges?.canManageApprovals}, Seating=${users[idx].privileges?.canManageSeating}`);
 
   res.json(users[idx]);
 });
@@ -6155,6 +6178,27 @@ apiRouter.delete('/announcements/:id', (req: Request, res: Response) => {
 // -------------------------------------------------------------
 const SEATING_VIEWER_ROLES: User['role'][] = ['superadmin', 'admin'];
 const SEATING_MANAGER_ROLES: User['role'][] = ['superadmin', 'admin'];
+
+function canActorManageSeating(actor: User | null | undefined): boolean {
+  if (!actor || actor.role === 'requester') return false;
+  if (actor.role === 'superadmin') return true;
+  if (actor.privileges?.canManageSeating !== undefined) {
+    return Boolean(actor.privileges.canManageSeating);
+  }
+  return SEATING_MANAGER_ROLES.includes(actor.role);
+}
+
+function canActorViewSeating(actor: User | null | undefined): boolean {
+  if (!actor || actor.role === 'requester') return false;
+  if (canActorManageSeating(actor)) return true;
+  if (actor.privileges?.canViewSeating !== undefined) {
+    return Boolean(actor.privileges.canViewSeating);
+  }
+  if (Array.isArray(actor.privileges?.allowedViews)) {
+    return actor.privileges.allowedViews.includes('seating-plans');
+  }
+  return SEATING_VIEWER_ROLES.includes(actor.role);
+}
 const VALID_SEATING_CELL_KINDS: SeatingCellKind[] = [
   'seat',
   'meeting_cabin',
@@ -6295,8 +6339,8 @@ function sanitizeSeatingCells(rawCells: unknown, rows: number, cols: number): Se
 
 apiRouter.get('/seating/buildings', (req: Request, res: Response) => {
   const actor = getOptionalActor(req);
-  if (!actor || !SEATING_VIEWER_ROLES.includes(actor.role)) {
-    return res.status(403).json({ error: 'Forbidden: Only Administrators can view seating floor plans.' });
+  if (!actor || !canActorViewSeating(actor)) {
+    return res.status(403).json({ error: 'Forbidden: You do not have permission to view seating floor plans.' });
   }
 
   const organizationId = typeof req.query.organizationId === 'string' ? req.query.organizationId.trim() : '';
@@ -6309,8 +6353,8 @@ apiRouter.get('/seating/buildings', (req: Request, res: Response) => {
 
 apiRouter.post('/seating/buildings', (req: Request, res: Response) => {
   const actor = getOptionalActor(req);
-  if (!actor || !SEATING_MANAGER_ROLES.includes(actor.role)) {
-    return res.status(403).json({ error: 'Forbidden: Only Administrators can create seating buildings.' });
+  if (!actor || !canActorManageSeating(actor)) {
+    return res.status(403).json({ error: 'Forbidden: Seating & Floor Plans management privilege required.' });
   }
 
   const {
@@ -6428,8 +6472,8 @@ apiRouter.post('/seating/buildings', (req: Request, res: Response) => {
 
 apiRouter.patch('/seating/buildings/:id', (req: Request, res: Response) => {
   const actor = getOptionalActor(req);
-  if (!actor || !SEATING_MANAGER_ROLES.includes(actor.role)) {
-    return res.status(403).json({ error: 'Forbidden: Only Administrators can modify seating buildings.' });
+  if (!actor || !canActorManageSeating(actor)) {
+    return res.status(403).json({ error: 'Forbidden: Seating & Floor Plans management privilege required.' });
   }
 
   const { id } = req.params;
@@ -6468,8 +6512,8 @@ apiRouter.patch('/seating/buildings/:id', (req: Request, res: Response) => {
 
 apiRouter.delete('/seating/buildings/:id', (req: Request, res: Response) => {
   const actor = getOptionalActor(req);
-  if (!actor || !SEATING_MANAGER_ROLES.includes(actor.role)) {
-    return res.status(403).json({ error: 'Forbidden: Only Administrators can delete seating buildings.' });
+  if (!actor || !canActorManageSeating(actor)) {
+    return res.status(403).json({ error: 'Forbidden: Seating & Floor Plans management privilege required.' });
   }
 
   const { id } = req.params;
@@ -6486,8 +6530,8 @@ apiRouter.delete('/seating/buildings/:id', (req: Request, res: Response) => {
 
 apiRouter.post('/seating/buildings/:buildingId/floors', (req: Request, res: Response) => {
   const actor = getOptionalActor(req);
-  if (!actor || !SEATING_MANAGER_ROLES.includes(actor.role)) {
-    return res.status(403).json({ error: 'Forbidden: Only Administrators can add floors.' });
+  if (!actor || !canActorManageSeating(actor)) {
+    return res.status(403).json({ error: 'Forbidden: Seating & Floor Plans management privilege required.' });
   }
 
   const { buildingId } = req.params;
@@ -6568,8 +6612,8 @@ apiRouter.post('/seating/buildings/:buildingId/floors', (req: Request, res: Resp
 
 apiRouter.patch('/seating/buildings/:buildingId/floors/:floorId', (req: Request, res: Response) => {
   const actor = getOptionalActor(req);
-  if (!actor || !SEATING_MANAGER_ROLES.includes(actor.role)) {
-    return res.status(403).json({ error: 'Forbidden: Only Administrators can edit floor plans.' });
+  if (!actor || !canActorManageSeating(actor)) {
+    return res.status(403).json({ error: 'Forbidden: Seating & Floor Plans management privilege required.' });
   }
 
   const { buildingId, floorId } = req.params;
@@ -6695,8 +6739,8 @@ apiRouter.patch('/seating/buildings/:buildingId/floors/:floorId', (req: Request,
 
 apiRouter.delete('/seating/buildings/:buildingId/floors/:floorId', (req: Request, res: Response) => {
   const actor = getOptionalActor(req);
-  if (!actor || !SEATING_MANAGER_ROLES.includes(actor.role)) {
-    return res.status(403).json({ error: 'Forbidden: Only Administrators can delete floors.' });
+  if (!actor || !canActorManageSeating(actor)) {
+    return res.status(403).json({ error: 'Forbidden: Seating & Floor Plans management privilege required.' });
   }
 
   const { buildingId, floorId } = req.params;
@@ -6732,11 +6776,11 @@ apiRouter.delete('/seating/buildings/:buildingId/floors/:floorId', (req: Request
   res.json({ success: true, building: updatedBuilding });
 });
 
-// Custom Floor Layout Templates (Admin-only)
+// Custom Floor Layout Templates
 apiRouter.get('/seating/templates', (req: Request, res: Response) => {
   const actor = getOptionalActor(req);
-  if (!actor || !SEATING_VIEWER_ROLES.includes(actor.role)) {
-    return res.status(403).json({ error: 'Forbidden: Only Administrators can view floor layout templates.' });
+  if (!actor || !canActorViewSeating(actor)) {
+    return res.status(403).json({ error: 'Forbidden: You do not have permission to view floor layout templates.' });
   }
   const templates = db.get('seatingTemplates') || [];
   res.json(templates);
@@ -6744,8 +6788,8 @@ apiRouter.get('/seating/templates', (req: Request, res: Response) => {
 
 apiRouter.post('/seating/templates', (req: Request, res: Response) => {
   const actor = getOptionalActor(req);
-  if (!actor || !SEATING_MANAGER_ROLES.includes(actor.role)) {
-    return res.status(403).json({ error: 'Forbidden: Only Administrators can create floor layout templates.' });
+  if (!actor || !canActorManageSeating(actor)) {
+    return res.status(403).json({ error: 'Forbidden: Seating & Floor Plans management privilege required.' });
   }
 
   const { organizationId, name, description, rows, cols, cells } = req.body || {};
@@ -6793,8 +6837,8 @@ apiRouter.post('/seating/templates', (req: Request, res: Response) => {
 
 apiRouter.delete('/seating/templates/:id', (req: Request, res: Response) => {
   const actor = getOptionalActor(req);
-  if (!actor || !SEATING_MANAGER_ROLES.includes(actor.role)) {
-    return res.status(403).json({ error: 'Forbidden: Only Administrators can delete floor layout templates.' });
+  if (!actor || !canActorManageSeating(actor)) {
+    return res.status(403).json({ error: 'Forbidden: Seating & Floor Plans management privilege required.' });
   }
 
   const { id } = req.params;

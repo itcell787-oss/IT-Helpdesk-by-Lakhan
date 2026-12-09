@@ -255,10 +255,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [userFormCanManageAssets, setUserFormCanManageAssets] = useState(true);
   const [userFormCanManageKb, setUserFormCanManageKb] = useState(false);
   const [userFormCanManageApprovals, setUserFormCanManageApprovals] = useState(false);
+  const [userFormCanManageSeating, setUserFormCanManageSeating] = useState(false);
   // Left pane navigation view privileges
   const [userFormCanViewDashboard, setUserFormCanViewDashboard] = useState(true);
   const [userFormCanViewTickets, setUserFormCanViewTickets] = useState(true);
   const [userFormCanViewAssets, setUserFormCanViewAssets] = useState(true);
+  const [userFormCanViewSeating, setUserFormCanViewSeating] = useState(false);
   const [userFormCanViewApprovals, setUserFormCanViewApprovals] = useState(false);
   const [userFormCanViewReports, setUserFormCanViewReports] = useState(false);
   const [userToDelete, setUserToDelete] = useState<User | null>(null);
@@ -797,10 +799,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [privCanManageAssets, setPrivCanManageAssets] = useState(true);
   const [privCanManageKb, setPrivCanManageKb] = useState(false);
   const [privCanManageApprovals, setPrivCanManageApprovals] = useState(false);
+  const [privCanManageSeating, setPrivCanManageSeating] = useState(false);
   // Left pane navigation view privileges
   const [privCanViewDashboard, setPrivCanViewDashboard] = useState(true);
   const [privCanViewTickets, setPrivCanViewTickets] = useState(true);
   const [privCanViewAssets, setPrivCanViewAssets] = useState(true);
+  const [privCanViewSeating, setPrivCanViewSeating] = useState(false);
   const [privCanViewApprovals, setPrivCanViewApprovals] = useState(false);
   const [privCanViewReports, setPrivCanViewReports] = useState(false);
   const [privSaving, setPrivSaving] = useState(false);
@@ -1553,12 +1557,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setUserFormCanManageAssets(true);
     setUserFormCanManageKb(false);
     setUserFormCanManageApprovals(false);
+    setUserFormCanManageSeating(false);
     // Left pane navigation view privileges
     setUserFormCanViewDashboard(true);
     setUserFormCanViewTickets(true);
     setUserFormCanViewAssets(true);
     setUserFormCanViewApprovals(false);
     setUserFormCanViewReports(false);
+    setUserFormCanViewSeating(false);
     setShowUserModal(true);
   };
 
@@ -1581,6 +1587,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setUserFormCanManageAssets(user.privileges?.canManageAssets ?? true);
     setUserFormCanManageKb(user.privileges?.canManageKnowledgeBase ?? (user.role === 'admin' || user.role === 'superadmin'));
     setUserFormCanManageApprovals(user.privileges?.canManageApprovals ?? (user.role === 'manager' || user.role === 'admin' || user.role === 'superadmin'));
+    setUserFormCanManageSeating(user.privileges?.canManageSeating ?? (user.role === 'admin' || user.role === 'superadmin'));
 
     // Left pane views
     const hasViews = Array.isArray(user.privileges?.allowedViews);
@@ -1589,6 +1596,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setUserFormCanViewAssets(user.privileges?.canViewAssets ?? (hasViews ? user.privileges!.allowedViews!.includes('assets') : true));
     setUserFormCanViewApprovals(user.privileges?.canViewApprovals ?? (hasViews ? user.privileges!.allowedViews!.includes('approvals') : (user.role === 'manager' || user.role === 'admin' || user.role === 'superadmin')));
     setUserFormCanViewReports(user.privileges?.canViewReports ?? (hasViews ? user.privileges!.allowedViews!.includes('reports') : (user.role === 'superadmin' || user.role === 'admin' || user.role === 'technician')));
+    setUserFormCanViewSeating(user.privileges?.canViewSeating ?? (user.privileges?.canManageSeating === true || (hasViews ? user.privileges!.allowedViews!.includes('seating-plans') : (user.role === 'superadmin' || user.role === 'admin'))));
 
     setShowUserModal(true);
   };
@@ -1603,6 +1611,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       if (userFormCanViewAssets) allowedViewsList.push('assets');
       if (userFormCanViewApprovals) allowedViewsList.push('approvals');
       if (userFormCanViewReports) allowedViewsList.push('reports');
+      if (userFormCanViewSeating || userFormCanManageSeating) allowedViewsList.push('seating-plans');
 
       const privilegesPayload = userFormRole !== 'requester' ? {
         canManageTickets: userFormCanManageTickets,
@@ -1610,11 +1619,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         canManageAssets: userFormCanManageAssets,
         canManageKnowledgeBase: userFormCanManageKb,
         canManageApprovals: userFormCanManageApprovals,
+        canManageSeating: userFormCanManageSeating,
         canViewDashboard: userFormCanViewDashboard,
         canViewTickets: userFormCanViewTickets,
         canViewAssets: userFormCanViewAssets,
         canViewApprovals: userFormCanViewApprovals,
         canViewReports: userFormCanViewReports,
+        canViewSeating: userFormCanViewSeating || userFormCanManageSeating,
         allowedViews: allowedViewsList,
       } : undefined;
 
@@ -1749,6 +1760,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setPrivCanManageAssets(user.privileges?.canManageAssets ?? true);
     setPrivCanManageKb(user.privileges?.canManageKnowledgeBase ?? (user.role === 'admin' || user.role === 'superadmin'));
     setPrivCanManageApprovals(user.privileges?.canManageApprovals ?? (user.role === 'manager' || user.role === 'admin' || user.role === 'superadmin'));
+    setPrivCanManageSeating(user.privileges?.canManageSeating ?? (user.role === 'admin' || user.role === 'superadmin'));
 
     const hasAllowedViews = Array.isArray(user.privileges?.allowedViews);
     setPrivCanViewDashboard(user.privileges?.canViewDashboard ?? (hasAllowedViews ? user.privileges!.allowedViews!.includes('dashboard') : (user.role !== 'inventory_manager')));
@@ -1756,6 +1768,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setPrivCanViewAssets(user.privileges?.canViewAssets ?? (hasAllowedViews ? user.privileges!.allowedViews!.includes('assets') : true));
     setPrivCanViewApprovals(user.privileges?.canViewApprovals ?? (hasAllowedViews ? user.privileges!.allowedViews!.includes('approvals') : (user.role === 'manager' || user.role === 'admin' || user.role === 'superadmin')));
     setPrivCanViewReports(user.privileges?.canViewReports ?? (hasAllowedViews ? user.privileges!.allowedViews!.includes('reports') : (user.role === 'superadmin' || user.role === 'admin' || user.role === 'technician')));
+    setPrivCanViewSeating(user.privileges?.canViewSeating ?? (user.privileges?.canManageSeating === true || (hasAllowedViews ? user.privileges!.allowedViews!.includes('seating-plans') : (user.role === 'superadmin' || user.role === 'admin'))));
   };
 
   const handleSavePrivileges = async (e: React.FormEvent) => {
@@ -1769,6 +1782,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       if (privCanViewAssets) allowedViewsList.push('assets');
       if (privCanViewApprovals) allowedViewsList.push('approvals');
       if (privCanViewReports) allowedViewsList.push('reports');
+      if (privCanViewSeating || privCanManageSeating) allowedViewsList.push('seating-plans');
 
       const updated = await api.updateUserPrivileges(privilegeUser.id, {
         canManageTickets: privCanManageTickets,
@@ -1776,20 +1790,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         canManageAssets: privCanManageAssets,
         canManageKnowledgeBase: privCanManageKb,
         canManageApprovals: privCanManageApprovals,
+        canManageSeating: privCanManageSeating,
         canViewDashboard: privCanViewDashboard,
         canViewTickets: privCanViewTickets,
         canViewAssets: privCanViewAssets,
         canViewApprovals: privCanViewApprovals,
         canViewReports: privCanViewReports,
+        canViewSeating: privCanViewSeating || privCanManageSeating,
         allowedViews: allowedViewsList,
       });
       if (onUpdateUser) {
         await onUpdateUser(privilegeUser.id, updated);
       }
       setPrivilegeUser(null);
-      alert(`Access privileges & left pane views updated successfully for ${privilegeUser.name}!\n• Views: ${allowedViewsList.join(', ')}\n• Tickets: ${privCanManageTickets ? 'Allowed' : 'Disabled'}\n• Delete: ${privCanDeleteTickets ? 'Allowed' : 'Disabled'}\n• Assets: ${privCanManageAssets ? 'Allowed' : 'Disabled'}\n• Approvals: ${privCanManageApprovals ? 'Allowed' : 'Disabled'}`);
     } catch (err: any) {
-      alert(err.message || 'Failed to update access privileges');
+      console.error('Failed to update access privileges:', err);
     } finally {
       setPrivSaving(false);
     }
@@ -2731,6 +2746,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               title={currentUser.role === 'superadmin' ? "Click to configure Approval Requests privilege" : "Approvals privilege"}
                             >
                               {user.privileges?.canManageApprovals ? 'Approvals' : 'No-Appr'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => currentUser.role === 'superadmin' && openPrivilegeModal(user)}
+                              disabled={currentUser.role !== 'superadmin'}
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold transition-all ${
+                                currentUser.role === 'superadmin' ? 'hover:scale-105 cursor-pointer shadow-xs' : 'cursor-default'
+                              } ${
+                                (user.privileges?.canManageSeating ?? (user.role === 'superadmin' || user.role === 'admin'))
+                                  ? 'bg-teal-100 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300 border border-teal-300 dark:border-teal-800/40'
+                                  : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
+                              }`}
+                              title={currentUser.role === 'superadmin' ? "Click to configure Seating & Floor Plans privilege" : "Seating & Floor Plans privilege"}
+                            >
+                              {(user.privileges?.canManageSeating ?? (user.role === 'superadmin' || user.role === 'admin')) ? 'Seating' : 'No-Seat'}
                             </button>
                             {currentUser.role === 'superadmin' && (
                               <button
@@ -6091,7 +6121,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <span className="font-semibold text-slate-800 dark:text-slate-200">Manage Approvals</span>
                     </label>
 
-                    <label className="flex items-center gap-2 p-2 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-white/5 cursor-pointer hover:border-cyan-500/30 col-span-1 sm:col-span-2">
+                    <label className="flex items-center gap-2 p-2 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-white/5 cursor-pointer hover:border-cyan-500/30">
                       <input
                         type="checkbox"
                         checked={userFormCanManageKb}
@@ -6099,6 +6129,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         className="w-4 h-4 rounded text-cyan-600 focus:ring-cyan-500 cursor-pointer"
                       />
                       <span className="font-semibold text-slate-800 dark:text-slate-200">Manage Knowledge Base</span>
+                    </label>
+
+                    <label className="flex items-center gap-2 p-2 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-white/5 cursor-pointer hover:border-cyan-500/30">
+                      <input
+                        type="checkbox"
+                        checked={userFormCanManageSeating}
+                        onChange={(e) => {
+                          setUserFormCanManageSeating(e.target.checked);
+                          if (e.target.checked) setUserFormCanViewSeating(true);
+                        }}
+                        className="w-4 h-4 rounded text-cyan-600 focus:ring-cyan-500 cursor-pointer"
+                      />
+                      <span className="font-semibold text-slate-800 dark:text-slate-200">Manage Seating &amp; Floor Plans</span>
                     </label>
                   </div>
 
@@ -6145,7 +6188,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         />
                         <span className="font-semibold text-slate-800 dark:text-slate-200">Approvals</span>
                       </label>
-                      <label className="flex items-center gap-2 p-1.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-white/5 cursor-pointer hover:border-cyan-500/30 col-span-2">
+                      <label className="flex items-center gap-2 p-1.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-white/5 cursor-pointer hover:border-cyan-500/30">
                         <input
                           type="checkbox"
                           checked={userFormCanViewReports}
@@ -6153,6 +6196,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           className="w-3.5 h-3.5 rounded text-cyan-600 focus:ring-cyan-500 cursor-pointer"
                         />
                         <span className="font-semibold text-slate-800 dark:text-slate-200">Reports &amp; SLA Metrics</span>
+                      </label>
+                      <label className="flex items-center gap-2 p-1.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-white/5 cursor-pointer hover:border-cyan-500/30">
+                        <input
+                          type="checkbox"
+                          checked={userFormCanViewSeating}
+                          onChange={(e) => setUserFormCanViewSeating(e.target.checked)}
+                          className="w-3.5 h-3.5 rounded text-cyan-600 focus:ring-cyan-500 cursor-pointer"
+                        />
+                        <span className="font-semibold text-slate-800 dark:text-slate-200">Seating &amp; Floor Plans</span>
                       </label>
                     </div>
                   </div>
@@ -6418,6 +6470,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   />
                 </label>
 
+                {/* Flag 6: Manage Seating & Floor Plans */}
+                <label className="flex items-start justify-between gap-3 p-2.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-white/5 cursor-pointer hover:border-cyan-500/40 transition-colors">
+                  <div>
+                    <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <span>Manage Seating &amp; Floor Plans</span>
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Design multi-building floor schematics, assign employees to desks/cabins/server rooms/reception, and sync asset locations.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={privCanManageSeating}
+                    onChange={(e) => {
+                      setPrivCanManageSeating(e.target.checked);
+                      if (e.target.checked) setPrivCanViewSeating(true);
+                    }}
+                    className="w-4 h-4 rounded text-cyan-600 focus:ring-cyan-500 cursor-pointer mt-0.5"
+                  />
+                </label>
+
                 {/* Left Navigation Pane Views Section */}
                 <div className="pt-2 border-t border-slate-200 dark:border-white/10 space-y-2">
                   <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center justify-between">
@@ -6461,12 +6534,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         className="w-4 h-4 rounded text-cyan-600 focus:ring-cyan-500 cursor-pointer"
                       />
                     </label>
-                    <label className="flex items-center justify-between p-2 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-white/5 cursor-pointer hover:border-cyan-500/40 transition-colors col-span-2">
+                    <label className="flex items-center justify-between p-2 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-white/5 cursor-pointer hover:border-cyan-500/40 transition-colors">
                       <span className="font-semibold text-slate-800 dark:text-slate-200">Reports &amp; SLA Metrics</span>
                       <input
                         type="checkbox"
                         checked={privCanViewReports}
                         onChange={(e) => setPrivCanViewReports(e.target.checked)}
+                        className="w-4 h-4 rounded text-cyan-600 focus:ring-cyan-500 cursor-pointer"
+                      />
+                    </label>
+                    <label className="flex items-center justify-between p-2 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-white/5 cursor-pointer hover:border-cyan-500/40 transition-colors">
+                      <span className="font-semibold text-slate-800 dark:text-slate-200">Seating &amp; Floor Plans</span>
+                      <input
+                        type="checkbox"
+                        checked={privCanViewSeating}
+                        onChange={(e) => setPrivCanViewSeating(e.target.checked)}
                         className="w-4 h-4 rounded text-cyan-600 focus:ring-cyan-500 cursor-pointer"
                       />
                     </label>

@@ -43,6 +43,7 @@ import {
   Hash,
   MousePointer2,
   UserMinus,
+  GripVertical,
 } from 'lucide-react';
 import {
   Asset,
@@ -330,7 +331,26 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
   onRefreshAssets,
   onRefreshUsers,
 }) => {
-  const canManage = currentUserRole === 'superadmin' || currentUserRole === 'admin';
+  const canManage =
+    currentUserRole === 'superadmin' ||
+    currentUser?.privileges?.canManageSeating === true ||
+    (currentUserRole === 'admin' && currentUser?.privileges?.canManageSeating !== false);
+  const canView =
+    canManage ||
+    currentUser?.privileges?.canViewSeating === true ||
+    (Array.isArray(currentUser?.privileges?.allowedViews) &&
+      currentUser.privileges.allowedViews.includes('seating-plans'));
+
+  // Draggable split slider between Floor Schema (left) and Desk Description / Inspector (right)
+  const [schemaSplitPct, setSchemaSplitPct] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('seating_schema_split_pct'));
+      if (Number.isFinite(saved) && saved >= 35 && saved <= 82) return saved;
+    } catch {}
+    return 68;
+  });
+  const [isResizingSplit, setIsResizingSplit] = useState(false);
+  const splitContainerRef = useRef<HTMLDivElement>(null);
 
   const [buildings, setBuildings] = useState<SeatingBuilding[]>([]);
   const [loading, setLoading] = useState(true);
@@ -446,7 +466,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
   >(null);
 
   const loadBuildings = useCallback(async () => {
-    if (!canManage) {
+    if (!canView) {
       setLoading(false);
       return;
     }
@@ -463,11 +483,61 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [canManage]);
+  }, [canView]);
 
   useEffect(() => {
     loadBuildings();
   }, [loadBuildings]);
+
+  // Smooth horizontal drag resizing between Floor Schema and Desk Description panel
+  useEffect(() => {
+    if (!isResizingSplit) return;
+    const prevCursor = document.body.style.cursor;
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    const updateSplitFromClientX = (clientX: number) => {
+      const container = splitContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const rawPct = ((clientX - rect.left) / rect.width) * 100;
+      const clamped = Math.round(Math.max(35, Math.min(82, rawPct)) * 10) / 10;
+      setSchemaSplitPct(clamped);
+    };
+
+    const onMouseMove = (e: MouseEvent) => {
+      updateSplitFromClientX(e.clientX);
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length > 0) {
+        updateSplitFromClientX(e.touches[0].clientX);
+      }
+    };
+    const onStop = () => {
+      setIsResizingSplit(false);
+    };
+
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onStop);
+    window.addEventListener('touchmove', onTouchMove, { passive: true });
+    window.addEventListener('touchend', onStop);
+    return () => {
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevUserSelect;
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onStop);
+      window.removeEventListener('touchmove', onTouchMove);
+      window.removeEventListener('touchend', onStop);
+    };
+  }, [isResizingSplit]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('seating_schema_split_pct', String(schemaSplitPct));
+    } catch {}
+  }, [schemaSplitPct]);
 
   // Lock background page scroll while browser-tab full-screen designer is active
   useEffect(() => {
@@ -2512,11 +2582,11 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
 
   const activeOrg = organizations.find((o) => o.id === effectiveOrgId);
 
-  if (!canManage) {
+  if (!canView) {
     return (
       <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-8 text-center">
         <p className="text-sm font-semibold text-slate-800 dark:text-slate-200">
-          Administrator access is required to view or edit Seating &amp; Floor Plans.
+          Seating &amp; Floor Plans permission is required to view or manage floor plans.
         </p>
       </div>
     );
@@ -3355,18 +3425,20 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
             </div>
           )}
 
-          {/* Floor Schema Diagram + Side Inspector */}
+          {/* Floor Schema Diagram + Draggable Slider Resizer + Side Inspector */}
           {(viewMode === 'diagram' || viewMode === 'split' || isFullScreen) && (
             <div
+              ref={splitContainerRef}
+              style={{ '--schema-split': `${schemaSplitPct}%` } as React.CSSProperties}
               className={
                 isFullScreen
-                  ? 'flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch'
-                  : 'grid grid-cols-1 xl:grid-cols-12 gap-4 items-start'
+                  ? 'flex-1 min-h-0 flex flex-col xl:flex-row items-stretch gap-3 xl:gap-0'
+                  : 'flex flex-col xl:flex-row items-start xl:items-stretch gap-4 xl:gap-0'
               }
             >
               {/* Interactive Blueprint Grid (Coordinate-positioned for 60fps up to 150x150) */}
               <div
-                className={`xl:col-span-8 2xl:col-span-9 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden ${
+                className={`w-full xl:w-[var(--schema-split)] xl:shrink-0 min-w-0 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden ${
                   isFullScreen ? 'flex flex-col min-h-0 h-full' : ''
                 }`}
               >
@@ -3701,9 +3773,66 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                 </div>
               </div>
 
+              {/* Draggable Slider Resizer Handle between Floor Schema and Desk Description */}
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize floor schema and desk description panels"
+                aria-valuenow={Math.round(schemaSplitPct)}
+                aria-valuemin={35}
+                aria-valuemax={82}
+                tabIndex={0}
+                title="Drag to resize Floor Schema & Desk Description (double-click to reset)"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  setIsResizingSplit(true);
+                }}
+                onTouchStart={() => {
+                  setIsResizingSplit(true);
+                }}
+                onDoubleClick={() => setSchemaSplitPct(68)}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    setSchemaSplitPct((p) => Math.max(35, Math.round((p - 2) * 10) / 10));
+                  } else if (e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    setSchemaSplitPct((p) => Math.min(82, Math.round((p + 2) * 10) / 10));
+                  } else if (e.key === 'Home') {
+                    e.preventDefault();
+                    setSchemaSplitPct(35);
+                  } else if (e.key === 'End') {
+                    e.preventDefault();
+                    setSchemaSplitPct(82);
+                  } else if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setSchemaSplitPct(68);
+                  }
+                }}
+                className="hidden xl:flex w-4 shrink-0 items-center justify-center cursor-col-resize group select-none focus:outline-none"
+              >
+                <div
+                  className={`relative h-full min-h-[220px] w-1 rounded-full transition-colors ${
+                    isResizingSplit
+                      ? 'bg-cyan-500'
+                      : 'bg-slate-200 dark:bg-slate-800 group-hover:bg-cyan-400 dark:group-hover:bg-cyan-500 group-focus-visible:bg-cyan-500'
+                  }`}
+                >
+                  <div
+                    className={`absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 flex items-center justify-center w-3.5 h-10 rounded-md border shadow-xs transition-colors ${
+                      isResizingSplit
+                        ? 'bg-cyan-600 border-cyan-500 text-white'
+                        : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-400 dark:text-slate-500 group-hover:border-cyan-500 group-hover:text-cyan-600 dark:group-hover:text-cyan-400'
+                    }`}
+                  >
+                    <GripVertical className="w-3 h-3" />
+                  </div>
+                </div>
+              </div>
+
               {/* Right-Side Desk, Mass Update & Assigned Asset Inspector */}
               <div
-                className={`xl:col-span-4 2xl:col-span-3 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-4 ${
+                className={`w-full xl:flex-1 xl:min-w-[260px] min-w-0 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-4 ${
                   isFullScreen ? 'h-full overflow-y-auto' : ''
                 }`}
               >

@@ -2228,6 +2228,101 @@ async function runTestSuite() {
       });
       assert('Superadmin can delete a custom floor template cleanly', delTplRes.status === 200);
 
+      // 7. Granular Manage Seating & Floor Plans privilege toggle (e.g. Auditor / Technician)
+      const auditor = (db.get('users') || []).find((u) => u.role === 'auditor') || tech;
+      const auditorDeniedBefore = await fetch(`${baseUrl}/api/seating/buildings`, {
+        headers: { 'x-user-id': auditor.id },
+      });
+      assert('Non-admin without Manage Seating privilege is denied GET /api/seating/buildings (403)', auditorDeniedBefore.status === 403);
+
+      const grantSeatingRes = await fetch(`${baseUrl}/api/users/${auditor.id}/privileges`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          canManageSeating: true,
+          canViewSeating: true,
+          allowedViews: ['dashboard', 'tickets', 'assets', 'seating-plans'],
+        }),
+      });
+      const grantSeatingJson = (await grantSeatingRes.json()) as any;
+      assert(
+        'Superadmin can grant Manage Seating & Floor Plans privilege to non-admin staff',
+        grantSeatingRes.status === 200 &&
+          grantSeatingJson.privileges?.canManageSeating === true &&
+          grantSeatingJson.privileges?.canViewSeating === true &&
+          Array.isArray(grantSeatingJson.privileges?.allowedViews) &&
+          grantSeatingJson.privileges.allowedViews.includes('seating-plans')
+      );
+
+      const auditorAllowedGet = await fetch(`${baseUrl}/api/seating/buildings`, {
+        headers: { 'x-user-id': auditor.id },
+      });
+      assert('Staff granted Manage Seating privilege can access GET /api/seating/buildings (200)', auditorAllowedGet.status === 200);
+
+      const auditorCreateTpl = await fetch(`${baseUrl}/api/seating/templates`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': auditor.id },
+        body: JSON.stringify({
+          organizationId: primaryOrg.id,
+          name: 'Delegated Staff Template',
+          rows: 6,
+          cols: 8,
+          cells: [],
+        }),
+      });
+      const auditorCreatedTpl = (await auditorCreateTpl.json()) as any;
+      assert('Staff granted Manage Seating privilege can create seating templates (201)', auditorCreateTpl.status === 201 && Boolean(auditorCreatedTpl.id));
+
+      if (auditorCreatedTpl?.id) {
+        const delAuditorTpl = await fetch(`${baseUrl}/api/seating/templates/${auditorCreatedTpl.id}`, {
+          method: 'DELETE',
+          headers: { 'x-user-id': auditor.id },
+        });
+        assert('Staff granted Manage Seating privilege can delete seating templates (200)', delAuditorTpl.status === 200);
+      }
+
+      // Revoke Manage Seating & View Seating -> access must return 403 immediately
+      const revokeSeatingRes = await fetch(`${baseUrl}/api/users/${auditor.id}/privileges`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          canManageSeating: false,
+          canViewSeating: false,
+          allowedViews: ['dashboard', 'tickets', 'assets'],
+        }),
+      });
+      assert('Superadmin can revoke Manage Seating privilege cleanly (200)', revokeSeatingRes.status === 200);
+
+      const auditorDeniedAfter = await fetch(`${baseUrl}/api/seating/buildings`, {
+        headers: { 'x-user-id': auditor.id },
+      });
+      assert('Revoking Manage Seating privilege immediately denies seating access (403)', auditorDeniedAfter.status === 403);
+
+      // 8. Non-destructive DB reload test: changing technician email to @confiancebizsol.com and changing password survives restart
+      const prevUsers = JSON.parse(JSON.stringify(db.get('users') || [])) as User[];
+      const techBefore = prevUsers.find((u) => u.id === tech.id);
+      if (techBefore) {
+        const updatedTechEmail = 'support.tech@confiancebizsol.com';
+        const updatedTechPass = 'CustomRetainedPass!2026';
+        const modifiedUsers = prevUsers.map((u) =>
+          u.id === tech.id ? { ...u, email: updatedTechEmail, password: updatedTechPass } : u
+        );
+        db.set('users', modifiedUsers);
+        // Simulate a server restart reload from disk (same code path triggered by sudo ./update.sh)
+        (db as any).loadOrSeed?.();
+        const reloadedTech = (db.get('users') || []).find((u) => u.id === tech.id);
+        assert(
+          'Technician with @confiancebizsol.com email and custom password is preserved across server restart',
+          Boolean(
+            reloadedTech &&
+              reloadedTech.email === updatedTechEmail &&
+              reloadedTech.password === updatedTechPass
+          )
+        );
+        // Restore original test user record
+        db.set('users', prevUsers);
+      }
+
       const delBldgRes = await fetch(`${baseUrl}/api/seating/buildings/${createdBldg.id}`, {
         method: 'DELETE',
         headers: { 'x-user-id': superadmin.id },

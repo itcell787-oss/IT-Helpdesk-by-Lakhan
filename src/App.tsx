@@ -522,25 +522,46 @@ export default function App() {
       return;
     }
 
-    // Inventory manager cannot view or manage tickets or admin-only seating plans; only ITSM & resources
+    const hasSeatingAccess =
+      currentUser.role === 'superadmin' ||
+      currentUser.privileges?.canManageSeating === true ||
+      currentUser.privileges?.canViewSeating === true ||
+      (Array.isArray(currentUser.privileges?.allowedViews) &&
+        currentUser.privileges.allowedViews.includes('seating-plans')) ||
+      (currentUser.role === 'admin' &&
+        currentUser.privileges?.canManageSeating !== false &&
+        currentUser.privileges?.canViewSeating !== false);
+
+    // Inventory manager cannot view or manage tickets; seating plans permitted only if explicitly granted
     if (currentUser.role === 'inventory_manager') {
-      if (['dashboard', 'tickets', 'tickets-my', 'tickets-unassigned', 'tickets-critical', 'ticket-detail', 'approvals', 'reports', 'email-channels', 'seating-plans', 'superadmin', 'superadmin-attendance'].includes(activeView)) {
+      if (
+        ['dashboard', 'tickets', 'tickets-my', 'tickets-unassigned', 'tickets-critical', 'ticket-detail', 'approvals', 'reports', 'email-channels', 'superadmin', 'superadmin-attendance'].includes(activeView) ||
+        (activeView === 'seating-plans' && !hasSeatingAccess)
+      ) {
         setActiveView('assets');
       }
       return;
     }
 
-    // Manager cannot access reports, email gateway, seating plans, or superadmin
+    // Manager cannot access reports, email gateway, or superadmin; seating plans permitted if granted
     if (currentUser.role === 'manager') {
-      if (['reports', 'email-channels', 'seating-plans', 'superadmin', 'superadmin-attendance'].includes(activeView)) {
+      if (
+        ['reports', 'email-channels', 'superadmin', 'superadmin-attendance'].includes(activeView) ||
+        (activeView === 'seating-plans' && !hasSeatingAccess)
+      ) {
         setActiveView('dashboard');
       }
       return;
     }
 
-    // Reports & SLA metrics: only visible to superadmin, admin, technician
+    // Reports & SLA metrics: only visible to superadmin, admin, technician (or explicitly granted view)
     if (activeView === 'reports') {
-      if (currentUser.role !== 'superadmin' && currentUser.role !== 'admin' && currentUser.role !== 'technician') {
+      const hasReports =
+        currentUser.role === 'superadmin' ||
+        currentUser.privileges?.canViewReports === true ||
+        (Array.isArray(currentUser.privileges?.allowedViews) && currentUser.privileges.allowedViews.includes('reports')) ||
+        (currentUser.privileges?.canViewReports !== false && (currentUser.role === 'admin' || currentUser.role === 'technician'));
+      if (!hasReports) {
         setActiveView('dashboard');
       }
       return;
@@ -554,9 +575,9 @@ export default function App() {
       return;
     }
 
-    // Seating & Floor Plans: only visible and editable by superadmin and admin
+    // Seating & Floor Plans: visible to superadmin, admin, or staff granted Seating & Floor Plans privilege
     if (activeView === 'seating-plans') {
-      if (currentUser.role !== 'superadmin' && currentUser.role !== 'admin') {
+      if (!hasSeatingAccess) {
         setActiveView('dashboard');
       }
       return;
@@ -1680,7 +1701,16 @@ export default function App() {
               />
             )}
 
-            {currentUser && (currentUser.role === 'superadmin' || currentUser.role === 'admin') && activeView === 'seating-plans' && (
+            {currentUser &&
+              (currentUser.role === 'superadmin' ||
+                currentUser.privileges?.canManageSeating === true ||
+                currentUser.privileges?.canViewSeating === true ||
+                (Array.isArray(currentUser.privileges?.allowedViews) &&
+                  currentUser.privileges.allowedViews.includes('seating-plans')) ||
+                (currentUser.role === 'admin' &&
+                  currentUser.privileges?.canManageSeating !== false &&
+                  currentUser.privileges?.canViewSeating !== false)) &&
+              activeView === 'seating-plans' && (
               <div className="space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-1">
                   <div className="flex items-center gap-3">

@@ -205,26 +205,6 @@ class DatabaseEngine {
         if (!parsed.defaultGatewayConfig) {
           parsed.defaultGatewayConfig = initialDefaultGateway;
         } else {
-          if (parsed.defaultGatewayConfig.fromEmail?.includes('confiancebizsol')) {
-            parsed.defaultGatewayConfig.fromEmail = '';
-            parsed.defaultGatewayConfig.status = 'disconnected';
-            parsed.defaultGatewayConfig.lastPollStatus = 'Not configured. Enter email credentials in Settings > Helpdesk Email Gateway to connect.';
-          }
-          if (parsed.defaultGatewayConfig.incomingHost?.includes('confiancebizsol')) {
-            parsed.defaultGatewayConfig.incomingHost = '';
-          }
-          if (parsed.defaultGatewayConfig.outgoingHost?.includes('confiancebizsol')) {
-            parsed.defaultGatewayConfig.outgoingHost = '';
-          }
-          if (parsed.defaultGatewayConfig.incomingUsername?.includes('confiancebizsol')) {
-            parsed.defaultGatewayConfig.incomingUsername = '';
-          }
-          if (parsed.defaultGatewayConfig.outgoingUsername?.includes('confiancebizsol')) {
-            parsed.defaultGatewayConfig.outgoingUsername = '';
-          }
-          if (parsed.defaultGatewayConfig.replyToEmail?.includes('confiancebizsol')) {
-            parsed.defaultGatewayConfig.replyToEmail = '';
-          }
           if (!parsed.defaultGatewayConfig.incomingHost) {
             parsed.defaultGatewayConfig.incomingHost = '';
           }
@@ -344,50 +324,41 @@ class DatabaseEngine {
         // Default guest session so visitors see guest portal by default
         parsed.currentUserId = '';
 
-        // Ensure users have passwords, username, and default privileges
+        // Ensure users have passwords, username, and default privileges WITHOUT ever overwriting existing user edits or passwords
         if (parsed.users) {
-          parsed.users = parsed.users
-            .map((u: any) => {
-              if (u.role === 'superadmin' || u.id === 'usr-superadmin') {
-                u.name = 'Lakhan Prajapati';
-                u.username = 'admin';
-                u.email = 'admin@lakhanglobal.com';
-                u.employeeCode = 'CBPL2045';
-                if (!u.title) {
-                  u.title = 'Super Administrator & Global Head of IT';
-                }
-                if (!u.password || u.password === 'Sports@9433' || u.password === 'Admin@123' || u.password === 'Lakhan@Production2026!') {
-                  u.password = 'L@khan@123';
-                  u.mustChangePassword = true;
-                }
-              } else if (!u.password) {
-                u.password = (u.role === 'admin') ? 'Admin@123' : (u.role === 'requester' ? 'User@123' : 'Tech@123');
+          parsed.users = parsed.users.map((u: any) => {
+            if (u.role === 'superadmin' || u.id === 'usr-superadmin') {
+              if (!u.name || !String(u.name).trim()) u.name = 'Lakhan Prajapati';
+              if (!u.username || !String(u.username).trim()) u.username = 'admin';
+              if (!u.email || !String(u.email).trim()) u.email = 'admin@lakhanglobal.com';
+              if (!u.employeeCode || !String(u.employeeCode).trim()) u.employeeCode = 'CBPL2045';
+              if (!u.title) {
+                u.title = 'Super Administrator & Global Head of IT';
               }
-              if (!u.privileges && (u.role === 'superadmin' || u.role === 'admin' || u.role === 'manager' || u.role === 'technician')) {
-                u.privileges = {
-                  canManageTickets: true,
-                  canDeleteTickets: u.role === 'superadmin' || u.role === 'admin',
-                  canManageAssets: true,
-                  canManageKnowledgeBase: u.role !== 'technician',
-                  canManageApprovals: u.role !== 'technician',
-                };
+              if (!u.password || !String(u.password).trim()) {
+                u.password = 'L@khan@123';
+                u.mustChangePassword = true;
               }
-              if ((u.role === 'technician' || u.role === 'manager' || u.role === 'admin' || u.role === 'superadmin') && (u.assignedWorkHoursPerDay === undefined || u.assignedWorkHoursPerDay === null)) {
-                u.assignedWorkHoursPerDay = 8;
-              }
-              return u;
-            })
-            .filter((u: any) => !u.email?.includes('confiancebizsol'));
-        }
-
-        if (parsed.tickets) {
-          parsed.tickets = parsed.tickets.filter((t: any) => !t.requesterEmail?.includes('confiancebizsol'));
-        }
-        if (parsed.comments) {
-          parsed.comments = parsed.comments.filter((c: any) => !c.authorEmail?.includes('confiancebizsol') && !c.emailRecipient?.includes('confiancebizsol'));
-        }
-        if (parsed.auditLogs) {
-          parsed.auditLogs = parsed.auditLogs.filter((a: any) => !a.details?.includes('confiancebizsol'));
+            } else if (!u.password || !String(u.password).trim()) {
+              u.password = (u.role === 'admin') ? 'Admin@123' : (u.role === 'requester' ? 'User@123' : 'Tech@123');
+            }
+            if (!u.privileges && (u.role === 'superadmin' || u.role === 'admin' || u.role === 'manager' || u.role === 'technician' || u.role === 'inventory_manager' || u.role === 'auditor')) {
+              const isAdminRole = u.role === 'superadmin' || u.role === 'admin';
+              u.privileges = {
+                canManageTickets: u.role !== 'inventory_manager' && u.role !== 'auditor',
+                canDeleteTickets: isAdminRole,
+                canManageAssets: u.role !== 'auditor',
+                canManageKnowledgeBase: isAdminRole || u.role === 'manager',
+                canManageApprovals: isAdminRole || u.role === 'manager',
+                canManageSeating: isAdminRole,
+                canViewSeating: isAdminRole,
+              };
+            }
+            if ((u.role === 'technician' || u.role === 'manager' || u.role === 'admin' || u.role === 'superadmin') && (u.assignedWorkHoursPerDay === undefined || u.assignedWorkHoursPerDay === null)) {
+              u.assignedWorkHoursPerDay = 8;
+            }
+            return u;
+          });
         }
 
         // Ensure active open tickets have active deadlines for live ticking timer
@@ -481,7 +452,40 @@ class DatabaseEngine {
         this.save(parsed);
         return parsed;
       } catch (err) {
-        console.error('Failed reading database file, reseeding initial data:', err);
+        console.error('[Database Engine] Failed reading primary database file; preserving corrupt copy and attempting backup recovery:', err);
+        try {
+          fs.copyFileSync(DB_FILE, `${DB_FILE}.corrupt.${Date.now()}`);
+        } catch {}
+        const recoveryCandidates: string[] = [
+          `${DB_FILE}.bak`,
+          path.join(BACKUP_DIR, 'latest_active_db.json'),
+        ];
+        try {
+          if (fs.existsSync(BACKUP_DIR)) {
+            const extraBackups = fs
+              .readdirSync(BACKUP_DIR)
+              .filter((f) => f.endsWith('.json') && f !== 'latest_active_db.json')
+              .map((f) => {
+                const full = path.join(BACKUP_DIR, f);
+                return { full, mtime: fs.statSync(full).mtimeMs };
+              })
+              .sort((a, b) => b.mtime - a.mtime)
+              .map((x) => x.full);
+            recoveryCandidates.push(...extraBackups);
+          }
+        } catch {}
+        for (const candidate of recoveryCandidates) {
+          if (!fs.existsSync(candidate)) continue;
+          try {
+            const recRaw = fs.readFileSync(candidate, 'utf-8');
+            const recParsed = JSON.parse(recRaw);
+            if (recParsed && Array.isArray(recParsed.users) && Array.isArray(recParsed.tickets)) {
+              console.warn(`[Database Engine] Recovered intact database from backup: ${candidate}`);
+              this.save(recParsed);
+              return recParsed;
+            }
+          } catch {}
+        }
       }
     }
 

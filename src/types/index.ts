@@ -6,13 +6,15 @@ export interface AdminPrivileges {
   canManageAssets: boolean;
   canManageKnowledgeBase: boolean;
   canManageApprovals: boolean;
+  canManageSeating?: boolean;
   // Left pane navigation view permissions for selected staff
   canViewDashboard?: boolean;
   canViewTickets?: boolean;
   canViewAssets?: boolean;
   canViewApprovals?: boolean;
   canViewReports?: boolean;
-  allowedViews?: string[]; // ['dashboard', 'tickets', 'assets', 'approvals', 'reports']
+  canViewSeating?: boolean;
+  allowedViews?: string[]; // ['dashboard', 'tickets', 'assets', 'approvals', 'reports', 'seating-plans']
 }
 
 export interface TicketSubmissionFormConfig {
