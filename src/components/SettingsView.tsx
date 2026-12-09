@@ -1568,6 +1568,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setShowUserModal(true);
   };
 
+  const handleOpenNewManager = () => {
+    setEditingUserId(null);
+    setUserFormName('');
+    setUserFormEmail('');
+    setUserFormEmployeeCode('');
+    setUserFormRole('manager');
+    setUserFormTitle('Team Manager');
+    setUserFormPhone('');
+    setUserFormTeam('General Operations');
+    setUserFormGroupId('');
+    setUserFormGroupName('');
+    setUserFormManagerId('');
+    setUserFormStatus('active');
+    setUserFormOrgId(organization.id);
+    setUserFormCanManageTickets(false);
+    setUserFormCanDeleteTickets(false);
+    setUserFormCanManageAssets(false);
+    setUserFormCanManageKb(false);
+    setUserFormCanManageApprovals(true);
+    setUserFormCanManageSeating(false);
+    setUserFormCanViewDashboard(true);
+    setUserFormCanViewTickets(false);
+    setUserFormCanViewAssets(true);
+    setUserFormCanViewApprovals(true);
+    setUserFormCanViewReports(false);
+    setUserFormCanViewSeating(false);
+    setShowUserModal(true);
+  };
+
   const handleEditUser = (user: User) => {
     setEditingUserId(user.id);
     setUserFormName(user.name);
@@ -2361,12 +2390,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 All administrators can register new users, edit user roles/posts, or provide the self-registration link to staff.
               </p>
             </div>
-            <button
-              onClick={handleOpenNewUser}
-              className="neu-btn-primary flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer whitespace-nowrap self-start sm:self-auto"
-            >
-              <UserPlus className="w-3.5 h-3.5" /> Register New User
-            </button>
+            <div className="flex items-center gap-2 flex-wrap self-start sm:self-auto">
+              <button
+                onClick={handleOpenNewUser}
+                className="neu-btn-primary flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer whitespace-nowrap"
+              >
+                <UserPlus className="w-3.5 h-3.5" /> Register New User
+              </button>
+              {currentUser.role === 'superadmin' && (
+                <button
+                  onClick={handleOpenNewManager}
+                  className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-xl transition-all cursor-pointer whitespace-nowrap bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm border border-indigo-500/40"
+                  title="Register a new Team Manager account (Super Admin only)"
+                >
+                  <Shield className="w-3.5 h-3.5" /> Register New Manager
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Organization-Specific Self-Registration Links & Custom PSK Configuration */}
@@ -5835,7 +5875,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div className="shrink-0 flex items-center justify-between gap-2.5 px-6 pt-5 pb-3 border-b border-slate-200 dark:border-white/10">
               <div className="flex items-center gap-2.5 text-slate-900 dark:text-white font-bold text-base">
                 <UserPlus className="w-5 h-5 text-cyan-600 dark:text-cyan-400" />
-                {editingUserId ? 'Edit User Profile & Role' : 'Register New User'}
+                {editingUserId
+                  ? 'Edit User Profile & Role'
+                  : userFormRole === 'manager'
+                    ? 'Register New Team Manager'
+                    : 'Register New User'}
               </div>
               <button
                 type="button"

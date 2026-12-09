@@ -100,15 +100,48 @@ export const Navbar: React.FC<NavbarProps> = ({
   };
 
   // Staff (Superadmin, Admin, Manager, Technician, Inventory Manager) vs End-User (Requester) vs Guest
-  // Inventory Manager does NOT see Console or Tickets, only ITSM & resources
+  // Inventory Manager does NOT see Console or Tickets, only ITSM & resources.
+  // Team Manager does NOT see Console, and only sees Tickets if Ticket View is enabled by Super Admin.
   // Users do NOT see Console, Tickets, or Assets & Inventory.
   const isInventoryManager = currentUser?.role === 'inventory_manager';
+  const isTeamManager = currentUser?.role === 'manager';
+  const privs = currentUser?.privileges;
+
+  const canShowConsoleInHeader =
+    !isInventoryManager &&
+    !isTeamManager &&
+    (currentUser?.role === 'superadmin' ||
+      privs?.canViewDashboard === true ||
+      (privs?.canViewDashboard !== false &&
+        (!Array.isArray(privs?.allowedViews) || privs.allowedViews.includes('dashboard'))));
+
+  const canShowTicketsInHeader =
+    !isInventoryManager &&
+    (currentUser?.role === 'superadmin' ||
+      (privs
+        ? privs.canViewTickets !== undefined
+          ? privs.canViewTickets
+          : Array.isArray(privs.allowedViews)
+            ? privs.allowedViews.includes('tickets')
+            : privs.canManageTickets !== undefined
+              ? privs.canManageTickets
+              : true
+        : true));
+
+  const canShowAssetsInHeader =
+    currentUser?.role === 'superadmin' ||
+    !privs ||
+    (privs.canViewAssets !== undefined
+      ? privs.canViewAssets
+      : Array.isArray(privs.allowedViews)
+        ? privs.allowedViews.includes('assets')
+        : true);
 
   const navItems = isStaff
     ? [
-        ...(isInventoryManager ? [] : [{ id: 'dashboard', label: 'Console', shortLabel: 'Console', icon: LayoutDashboard }]),
-        ...(isInventoryManager ? [] : [{ id: 'tickets', label: 'Tickets', shortLabel: 'Tickets', icon: TicketIcon }]),
-        { id: 'assets', label: 'Assets & Inventory', shortLabel: 'Assets', icon: Boxes },
+        ...(canShowConsoleInHeader ? [{ id: 'dashboard', label: 'Console', shortLabel: 'Console', icon: LayoutDashboard }] : []),
+        ...(canShowTicketsInHeader ? [{ id: 'tickets', label: 'Tickets', shortLabel: 'Tickets', icon: TicketIcon }] : []),
+        ...(canShowAssetsInHeader ? [{ id: 'assets', label: 'Assets & Inventory', shortLabel: 'Assets', icon: Boxes }] : []),
         { id: 'kb', label: 'Knowledge Base', shortLabel: 'KB', icon: BookOpen },
         { id: 'portal', label: 'End-User Portal', shortLabel: 'Portal', icon: ExternalLink },
       ]

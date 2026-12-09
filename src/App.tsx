@@ -1466,9 +1466,24 @@ export default function App() {
               </div>
             )}
 
-            {currentUser && activeView === 'dashboard' && metrics && (
+            {currentUser && activeView === 'dashboard' && (metrics || currentUser.role === 'manager') && (
               <DashboardView
-                metrics={metrics}
+                metrics={
+                  metrics || {
+                    totalTickets: tickets.length,
+                    openTickets: tickets.filter((t) => t.status !== 'resolved' && t.status !== 'closed').length,
+                    resolvedTickets: tickets.filter((t) => t.status === 'resolved' || t.status === 'closed').length,
+                    criticalTickets: tickets.filter((t) => t.priority === 'critical' && t.status !== 'resolved' && t.status !== 'closed').length,
+                    overdueTickets: 0,
+                    slaCompliancePercent: 100,
+                    avgResolutionHours: 0,
+                    avgFirstResponseMinutes: 0,
+                    csatScore: '0.0',
+                    byPriority: {},
+                    byStatus: {},
+                    byCategory: {},
+                  }
+                }
                 tickets={tickets}
                 assets={assets}
                 approvals={approvals}
