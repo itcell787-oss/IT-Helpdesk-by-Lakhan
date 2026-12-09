@@ -78,6 +78,7 @@ export interface User {
   groupName?: string;
   managerId?: string;
   locationId?: string;
+  assignedDeskNo?: string; // Synced from Seating & Floor Plans (desk, meeting cabin, server room, or reception)
   phone?: string;
   status: 'active' | 'suspended' | 'invited';
   privileges?: AdminPrivileges;
@@ -699,6 +700,7 @@ export type SeatingCellKind =
   | 'seat'
   | 'meeting_cabin'
   | 'conference_room'
+  | 'reception'
   | 'entry'
   | 'lift'
   | 'server_room'

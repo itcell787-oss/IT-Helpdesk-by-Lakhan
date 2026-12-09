@@ -1865,6 +1865,32 @@ class EmailGatewayService {
       db.set('users', [...users, matchedUser]);
     }
 
+    // Resolve assigned desk from Seating & Floor Plans (if user is seated in a desk, meeting cabin, server room, or reception)
+    const resolveUserSeatingDesk = (uid: string): string | undefined => {
+      const seatingBuildings = db.get('seatingBuildings') || [];
+      const assignable = ['seat', 'meeting_cabin', 'server_room', 'reception'];
+      for (const b of seatingBuildings) {
+        for (const flr of b.floors || []) {
+          for (const c of flr.cells || []) {
+            if (assignable.includes(c.kind) && c.assignedUserId === uid) {
+              const code = c.seatCode?.trim();
+              const lbl = c.label?.trim();
+              if (c.kind === 'seat') {
+                return `${b.name} • ${flr.name}${code ? ` • ${code}` : ''}`;
+              }
+              const zDefault = c.kind === 'meeting_cabin' ? 'Meeting Cabin' : c.kind === 'server_room' ? 'Server Room' : 'Reception';
+              const zName = lbl || zDefault;
+              return code && code.toLowerCase() !== zName.toLowerCase()
+                ? `${b.name} • ${flr.name} • ${zName} (${code})`
+                : `${b.name} • ${flr.name} • ${code || zName}`;
+            }
+          }
+        }
+      }
+      return undefined;
+    };
+    const resolvedLocationDesk = resolveUserSeatingDesk(matchedUser.id) || matchedUser.assignedDeskNo;
+
     let newTicket: Ticket = {
       id: ticketId,
       subject: cleanSubject || 'Support Request via Email',
@@ -1884,6 +1910,7 @@ class EmailGatewayService {
       organizationName: resolvedOrgName,
       departmentId: matchedUser.departmentId,
       locationId: matchedUser.locationId,
+      locationDesk: resolvedLocationDesk,
       assignedTechnicianId: assignedTechId,
       assignedTechnicianName: assignedTechName,
       assignedTeamId,

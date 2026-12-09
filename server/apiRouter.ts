@@ -516,9 +516,14 @@ apiRouter.post('/auth/login', (req: Request, res: Response) => {
   logAudit(user, 'auth.login', 'auth', user.id, `User ${user.name} logged in via ${portalType || 'web'} portal (Session: ${sessionToken.slice(0, 10)}...)`);
 
   const org = userOrg || organizations[0];
+  const userDeskMap = buildUserSeatingDeskMap();
+  const enrichedUser = {
+    ...user,
+    assignedDeskNo: userDeskMap.get(user.id) || user.assignedDeskNo,
+  };
 
   res.json({
-    user,
+    user: enrichedUser,
     organization: org,
     sessionToken,
   });
@@ -747,8 +752,13 @@ apiRouter.patch('/users/:id/privileges', (req: Request, res: Response) => {
 });
 
 apiRouter.get('/users', (req: Request, res: Response) => {
-  const users = db.get('users');
-  res.json(users);
+  const users = db.get('users') || [];
+  const userDeskMap = buildUserSeatingDeskMap();
+  const enriched = users.map((u) => ({
+    ...u,
+    assignedDeskNo: userDeskMap.get(u.id) || u.assignedDeskNo,
+  }));
+  res.json(enriched);
 });
 
 apiRouter.post('/users', (req: Request, res: Response) => {
@@ -1958,6 +1968,10 @@ apiRouter.get('/tickets', (req: Request, res: Response) => {
       const matchedOrg = orgs.find(o => o.id === cleanTicket.organizationId);
       cleanTicket.organizationName = matchedOrg ? matchedOrg.name : (cleanTicket.organizationName || UNSPECIFIED_ORG_NAME);
     }
+    const seatingDeskForRequester = cleanTicket.requesterId ? buildUserSeatingDeskMap().get(cleanTicket.requesterId) : undefined;
+    if (seatingDeskForRequester && (!cleanTicket.locationDesk || cleanTicket.locationDesk === 'Desk #1')) {
+      cleanTicket.locationDesk = seatingDeskForRequester;
+    }
     const allSurveys = db.get('surveys') || [];
     const matchedSurvey = allSurveys.find(s => s.ticketId === cleanTicket.id);
     if (matchedSurvey && !cleanTicket.satisfactionRating) {
@@ -2114,6 +2128,10 @@ apiRouter.get('/tickets/:id', (req: Request, res: Response) => {
   } else {
     const matchedOrg = orgsList.find((o: any) => o.id === cleanTicket.organizationId);
     cleanTicket.organizationName = matchedOrg ? matchedOrg.name : (cleanTicket.organizationName || UNSPECIFIED_ORG_NAME);
+  }
+  const seatingDeskForTicketReq = cleanTicket.requesterId ? buildUserSeatingDeskMap().get(cleanTicket.requesterId) : undefined;
+  if (seatingDeskForTicketReq && (!cleanTicket.locationDesk || cleanTicket.locationDesk === 'Desk #1')) {
+    cleanTicket.locationDesk = seatingDeskForTicketReq;
   }
 
   const { status: slaStat, breachReason } = evaluateSlaStatus(cleanTicket);
@@ -2306,7 +2324,12 @@ apiRouter.post('/tickets', (req: Request, res: Response) => {
     organizationName: resolvedTicketOrg.name,
     departmentId: departmentId || matchedUser?.departmentId,
     locationId: locationId || matchedUser?.locationId,
-    locationDesk: locationDesk || req.body.customFields?.locationDesk || customFields?.locationDesk || 'Desk #1',
+    locationDesk:
+      (typeof locationDesk === 'string' && locationDesk.trim()) ||
+      req.body.customFields?.locationDesk ||
+      customFields?.locationDesk ||
+      (matchedUser ? buildUserSeatingDeskMap().get(matchedUser.id) || matchedUser.assignedDeskNo : undefined) ||
+      'Desk #1',
     assignedTeamId: resolvedAssignedTeamId,
     assignedTechnicianId: resolvedAssignedTechId,
     assignedTechnicianName: resolvedAssignedTechName,
@@ -3041,10 +3064,16 @@ apiRouter.get('/assets', (req: Request, res: Response) => {
   const organizations = db.get('organizations') || [];
   const currentOrg = (actor && organizations.find(o => o.id === actor.organizationId)) || organizations[0];
   const defCurrency = currentOrg?.systemSettings?.defaultCurrency || '₹';
-  const mappedAssets = assets.map(a => ({
-    ...a,
-    costCurrency: (a.costCurrency && a.costCurrency !== '$') ? a.costCurrency : defCurrency,
-  }));
+  const userDeskMap = buildUserSeatingDeskMap();
+  const mappedAssets = assets.map(a => {
+    const uid = a.assignedUserId || a.assignedToUserId;
+    const seatingDesk = uid ? userDeskMap.get(uid) : undefined;
+    return {
+      ...a,
+      locationDesk: seatingDesk || a.locationDesk,
+      costCurrency: (a.costCurrency && a.costCurrency !== '$') ? a.costCurrency : defCurrency,
+    };
+  });
 
   // Requesters can only see equipment assigned to their personal account
   if (actor && actor.role === 'requester') {
@@ -3144,7 +3173,14 @@ apiRouter.post('/assets', (req: Request, res: Response) => {
     manufacturer: req.body.manufacturer || 'Standard Issue',
     model: req.body.model || '',
     serialNumber: req.body.serialNumber || `SN-${Date.now().toString().slice(-6)}`,
-    locationDesk: req.body.locationDesk || 'Assigned Desk',
+    locationDesk:
+      (typeof req.body.locationDesk === 'string' &&
+      req.body.locationDesk.trim() &&
+      req.body.locationDesk.trim() !== 'Assigned Desk'
+        ? req.body.locationDesk.trim()
+        : (assignedUserId ? buildUserSeatingDeskMap().get(assignedUserId) : undefined) ||
+          req.body.locationDesk ||
+          'Assigned Desk'),
     assignedUserId,
     assignedUserName,
     assignedToUserId: assignedUserId,
@@ -6123,6 +6159,7 @@ const VALID_SEATING_CELL_KINDS: SeatingCellKind[] = [
   'seat',
   'meeting_cabin',
   'conference_room',
+  'reception',
   'entry',
   'lift',
   'server_room',
@@ -6132,6 +6169,46 @@ const VALID_SEATING_CELL_KINDS: SeatingCellKind[] = [
   'wall',
   'custom_zone',
 ];
+
+const ASSIGNABLE_SEATING_KINDS: SeatingCellKind[] = [
+  'seat',
+  'meeting_cabin',
+  'server_room',
+  'reception',
+];
+
+function formatSeatingCellDeskLabel(buildingName: string, floorName: string, cell: SeatingCell): string {
+  const zoneDefaults: Partial<Record<SeatingCellKind, string>> = {
+    meeting_cabin: 'Meeting Cabin',
+    server_room: 'Server Room',
+    reception: 'Reception',
+  };
+  const code = cell.seatCode?.trim();
+  const label = cell.label?.trim();
+  if (cell.kind === 'seat') {
+    return `${buildingName} • ${floorName}${code ? ` • ${code}` : ''}`;
+  }
+  const zoneLabel = label || zoneDefaults[cell.kind] || 'Room';
+  if (code && code.toLowerCase() !== zoneLabel.toLowerCase()) {
+    return `${buildingName} • ${floorName} • ${zoneLabel} (${code})`;
+  }
+  return `${buildingName} • ${floorName} • ${code || zoneLabel}`;
+}
+
+function buildUserSeatingDeskMap(buildings?: SeatingBuilding[]): Map<string, string> {
+  const map = new Map<string, string>();
+  const list = buildings || db.get('seatingBuildings') || [];
+  for (const b of list) {
+    for (const flr of b.floors || []) {
+      for (const c of flr.cells || []) {
+        if (ASSIGNABLE_SEATING_KINDS.includes(c.kind) && c.assignedUserId) {
+          map.set(c.assignedUserId, formatSeatingCellDeskLabel(b.name, flr.name, c));
+        }
+      }
+    }
+  }
+  return map;
+}
 
 function createDeskRowsCells(floorPrefix: string, rows: number, cols: number, targetSeats: number): SeatingCell[] {
   const cells: SeatingCell[] = [];
@@ -6551,23 +6628,46 @@ apiRouter.patch('/seating/buildings/:buildingId/floors/:floorId', (req: Request,
   buildings[bIdx] = updatedBuilding;
   db.set('seatingBuildings', buildings);
 
-  // Optionally sync assigned user asset locationDesk strings with their desk code on this floor
+  // Sync user assignedDeskNo across all buildings (including Seat, Meeting Cabin, Server Room & Reception)
+  const fullUserDeskMap = buildUserSeatingDeskMap(buildings);
+  const allUsers = db.get('users') || [];
+  let usersChanged = false;
+  const updatedUsers = allUsers.map((u) => {
+    const nextDesk = fullUserDeskMap.get(u.id);
+    if (nextDesk && u.assignedDeskNo !== nextDesk) {
+      usersChanged = true;
+      return { ...u, assignedDeskNo: nextDesk };
+    }
+    if (!nextDesk && u.assignedDeskNo) {
+      usersChanged = true;
+      const { assignedDeskNo: _removed, ...rest } = u;
+      return rest as User;
+    }
+    return u;
+  });
+  if (usersChanged) {
+    db.set('users', updatedUsers);
+  }
+
+  // Optionally sync assigned user asset locationDesk strings with their desk / cabin / room on this floor
   let syncedAssetsCount = 0;
-  if (syncAssetLocations) {
-    const userDeskMap = new Map<string, string>();
+  if (syncAssetLocations !== false) {
+    const floorUserDeskMap = new Map<string, string>();
     for (const c of updatedFloor.cells) {
-      if (c.kind === 'seat' && c.assignedUserId) {
-        const deskLabel = `${updatedBuilding.name} • ${updatedFloor.name}${c.seatCode ? ` • ${c.seatCode}` : ''}`;
-        userDeskMap.set(c.assignedUserId, deskLabel);
+      if (ASSIGNABLE_SEATING_KINDS.includes(c.kind) && c.assignedUserId) {
+        floorUserDeskMap.set(
+          c.assignedUserId,
+          formatSeatingCellDeskLabel(updatedBuilding.name, updatedFloor.name, c)
+        );
       }
     }
-    if (userDeskMap.size > 0) {
+    if (floorUserDeskMap.size > 0) {
       const assets = db.get('assets') || [];
       let changed = false;
       const updatedAssets = assets.map((a) => {
         const uid = a.assignedUserId || a.assignedToUserId;
-        if (uid && userDeskMap.has(uid)) {
-          const nextDesk = userDeskMap.get(uid)!;
+        if (uid && floorUserDeskMap.has(uid)) {
+          const nextDesk = floorUserDeskMap.get(uid)!;
           if (a.locationDesk !== nextDesk) {
             changed = true;
             syncedAssetsCount += 1;

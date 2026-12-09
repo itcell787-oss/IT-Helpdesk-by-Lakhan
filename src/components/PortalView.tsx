@@ -349,6 +349,25 @@ export const PortalView: React.FC<PortalViewProps> = ({
     );
   }, [currentUser, assets]);
 
+  // Resolve current user's assigned desk/room from Seating & Floor Plans (with fallback to their assigned assets)
+  const resolvedUserDesk = React.useMemo(() => {
+    if (!currentUser) return '';
+    const liveUser = availableUsers?.find((u) => u.id === currentUser.id);
+    if (liveUser?.assignedDeskNo) return liveUser.assignedDeskNo;
+    if (currentUser.assignedDeskNo) return currentUser.assignedDeskNo;
+    const assetDesk = myAssignedAssets.find(
+      (a) => a.locationDesk && a.locationDesk.trim() && a.locationDesk !== 'Assigned Desk'
+    )?.locationDesk;
+    return assetDesk || '';
+  }, [currentUser, availableUsers, myAssignedAssets]);
+
+  // Auto-populate Location / Desk No on the Portal ticket form from Seating & Floor Plan assignment
+  useEffect(() => {
+    if (resolvedUserDesk && !formLocationDesk.trim()) {
+      setFormLocationDesk(resolvedUserDesk);
+    }
+  }, [resolvedUserDesk]);
+
   // Service Catalog requests submitted by current user with approval & fulfillment status
   const myCatalogRequests = React.useMemo(() => {
     if (!currentUser) return [];
@@ -735,7 +754,7 @@ export const PortalView: React.FC<PortalViewProps> = ({
         setSubmitSuccess(null);
         setFormSubject('');
         setFormDescription('');
-        setFormLocationDesk('');
+        setFormLocationDesk(resolvedUserDesk || '');
         setFormAttachments([]);
         setCustomValues({});
         setManagerEmail('');
@@ -1918,6 +1937,12 @@ export const PortalView: React.FC<PortalViewProps> = ({
               <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
                 Hardware equipment, laptops, workstations, monitors, and peripherals registered and assigned to your employee profile.
               </p>
+              {resolvedUserDesk && (
+                <div className="mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/40 text-[11px] font-mono font-bold text-emerald-800 dark:text-emerald-300">
+                  <MapPin className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span>Assigned Seating / Desk: {resolvedUserDesk}</span>
+                </div>
+              )}
             </div>
 
             <div className="flex items-center gap-2">
@@ -1931,7 +1956,7 @@ export const PortalView: React.FC<PortalViewProps> = ({
                     setNewAssetManufacturer('');
                     setNewAssetModel('');
                     setNewAssetSerial('');
-                    setNewAssetLocationDesk('');
+                    setNewAssetLocationDesk(resolvedUserDesk || '');
                     setAssetActionError(null);
                     setShowAddAssetModal(true);
                   }}
@@ -2004,7 +2029,7 @@ export const PortalView: React.FC<PortalViewProps> = ({
                     setNewAssetManufacturer('');
                     setNewAssetModel('');
                     setNewAssetSerial('');
-                    setNewAssetLocationDesk('');
+                    setNewAssetLocationDesk(resolvedUserDesk || '');
                     setAssetActionError(null);
                     setShowAddAssetModal(true);
                   }}
@@ -2056,7 +2081,7 @@ export const PortalView: React.FC<PortalViewProps> = ({
                           <span>Location / Desk No:</span>
                         </span>
                         <span className="font-mono font-bold text-cyan-700 dark:text-cyan-400">
-                          {asset.locationDesk || 'Assigned Desk'}
+                          {asset.locationDesk || resolvedUserDesk || 'Assigned Desk'}
                         </span>
                       </div>
                       {asset.assignedDate && (

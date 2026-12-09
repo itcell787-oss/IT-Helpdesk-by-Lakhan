@@ -47,6 +47,7 @@ import {
   Power,
   Paperclip,
   Megaphone,
+  MapPin,
 } from 'lucide-react';
 import { api } from '../services/api';
 import {
@@ -2588,6 +2589,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <th className="py-3 px-3">Organization</th>
                     <th className="py-3 px-3">Access Privileges</th>
                     <th className="py-3 px-3">Designation / Post</th>
+                    <th className="py-3 px-3">Desk / Seating</th>
                     <th className="py-3 px-3">Contact</th>
                     <th className="py-3 px-3">Status</th>
                     <th className="py-3 px-4 text-right">Actions</th>
@@ -2752,6 +2754,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             Group: {user.groupName}
                           </div>
                         )}
+                      </td>
+
+                      <td className="py-3 px-3">
+                        {(() => {
+                          const userAssets = (assets || []).filter(
+                            (a) =>
+                              a.assignedUserId === user.id ||
+                              a.assignedToUserId === user.id ||
+                              (a.assignedUserName && a.assignedUserName.toLowerCase() === user.name.toLowerCase())
+                          );
+                          const deskNo =
+                            user.assignedDeskNo ||
+                            userAssets.find((a) => a.locationDesk && a.locationDesk !== 'Assigned Desk')?.locationDesk ||
+                            '';
+                          return deskNo ? (
+                            <div className="space-y-0.5 max-w-[200px]">
+                              <span
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/40 max-w-full"
+                                title={deskNo}
+                              >
+                                <MapPin className="w-3 h-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                                <span className="truncate">{deskNo}</span>
+                              </span>
+                              {userAssets.length > 0 && (
+                                <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
+                                  {userAssets.length} asset{userAssets.length === 1 ? '' : 's'}
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-[11px] text-slate-400 italic">Unassigned</span>
+                          );
+                        })()}
                       </td>
 
                       <td className="py-3 px-3 text-slate-600 dark:text-slate-400 font-mono text-[11px]">

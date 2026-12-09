@@ -189,11 +189,25 @@ export const NewTicketModal: React.FC<NewTicketModalProps> = ({
       }
       setRequesterEmail(currentUser?.email || '');
       setRequesterId(currentUser?.id || 'guest');
+      const liveUser = currentUser ? users.find((u) => u.id === currentUser.id) : undefined;
+      const userDesk =
+        liveUser?.assignedDeskNo ||
+        currentUser?.assignedDeskNo ||
+        (currentUser
+          ? assets.find(
+              (a) =>
+                (a.assignedUserId === currentUser.id || a.assignedToUserId === currentUser.id) &&
+                a.locationDesk &&
+                a.locationDesk !== 'Assigned Desk'
+            )?.locationDesk
+          : '') ||
+        '';
+      setLocationDesk(userDesk);
       setOtpSent(false);
       setOtpMessage(null);
       setOtpError(null);
     }
-  }, [isOpen, currentUser, requireOtp]);
+  }, [isOpen, currentUser, users, assets, requireOtp]);
 
   // Live KB Article Suggestion based on subject text
   useEffect(() => {
@@ -682,7 +696,16 @@ export const NewTicketModal: React.FC<NewTicketModalProps> = ({
               <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1">Associated IT Asset (Optional)</label>
               <select
                 value={selectedAssetId}
-                onChange={(e) => setSelectedAssetId(e.target.value)}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setSelectedAssetId(nextId);
+                  if (nextId && !locationDesk.trim()) {
+                    const picked = assets.find((a) => a.id === nextId);
+                    if (picked?.locationDesk && picked.locationDesk !== 'Assigned Desk') {
+                      setLocationDesk(picked.locationDesk);
+                    }
+                  }
+                }}
                 className="w-full px-3 py-1.5 text-xs font-semibold neu-select bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100"
               >
                 <option value="">None / Not Applicable</option>

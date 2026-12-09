@@ -1705,8 +1705,24 @@ export default function App() {
                   currentUserRole={currentUser.role}
                   onUpdateAsset={handleUpdateAsset}
                   onRefreshAssets={async () => {
-                    const latest = await api.getAssets();
-                    setAssets(latest);
+                    const [latestAssets, latestTickets] = await Promise.all([
+                      api.getAssets(),
+                      api.getTickets().catch(() => null),
+                    ]);
+                    setAssets(latestAssets);
+                    if (latestTickets) setTickets(latestTickets);
+                  }}
+                  onRefreshUsers={async () => {
+                    const latestUsers = await api.getUsers();
+                    setAvailableUsers(latestUsers);
+                    if (currentUser) {
+                      const updatedSelf = latestUsers.find((u) => u.id === currentUser.id);
+                      if (updatedSelf) {
+                        setCurrentUser((prev) =>
+                          prev ? { ...prev, assignedDeskNo: updatedSelf.assignedDeskNo } : prev
+                        );
+                      }
+                    }
                   }}
                 />
               </div>

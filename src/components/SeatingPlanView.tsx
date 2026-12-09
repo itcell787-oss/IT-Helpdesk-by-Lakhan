@@ -66,10 +66,42 @@ interface SeatingPlanViewProps {
   currentUserRole?: UserRole;
   onUpdateAsset?: (id: string, data: Partial<Asset>) => Promise<unknown> | void;
   onRefreshAssets?: () => Promise<void> | void;
+  onRefreshUsers?: () => Promise<void> | void;
 }
 
 type DesignerTool = 'select' | SeatingCellKind | 'erase';
 type ViewMode = 'diagram' | 'table' | 'split';
+
+const ASSIGNABLE_CELL_KINDS: SeatingCellKind[] = ['seat', 'meeting_cabin', 'server_room', 'reception'];
+const isAssignableCellKind = (kind: SeatingCellKind): boolean => ASSIGNABLE_CELL_KINDS.includes(kind);
+
+function formatCellDeskLabel(
+  buildingName: string | undefined,
+  floorName: string | undefined,
+  cell: SeatingCell
+): string {
+  const bName = (buildingName || '').trim();
+  const fName = (floorName || '').trim();
+  const roomFallback =
+    cell.kind === 'meeting_cabin'
+      ? 'Meeting Cabin'
+      : cell.kind === 'server_room'
+      ? 'Server Room'
+      : cell.kind === 'reception'
+      ? 'Reception'
+      : '';
+  const code = (cell.seatCode || '').trim();
+  const roomLabel = (cell.label || '').trim() || roomFallback;
+  let slotPart = '';
+  if (cell.kind === 'seat') {
+    slotPart = code || `R${cell.row + 1}C${cell.col + 1}`;
+  } else {
+    slotPart = code && roomLabel && code.toLowerCase() !== roomLabel.toLowerCase()
+      ? `${roomLabel} (${code})`
+      : code || roomLabel || `R${cell.row + 1}C${cell.col + 1}`;
+  }
+  return [bName, fName, slotPart].filter(Boolean).join(' • ');
+}
 
 const ZONE_META: Record<
   SeatingCellKind,
@@ -135,6 +167,15 @@ const ZONE_META: Record<
     cellClass:
       'bg-cyan-300 text-slate-950 border-slate-700/80 dark:bg-cyan-400 dark:text-slate-950 dark:border-cyan-700',
     swatchClass: 'bg-cyan-300 border-cyan-700',
+  },
+  reception: {
+    label: 'Reception',
+    shortLabel: 'Reception',
+    defaultColSpan: 2,
+    defaultRowSpan: 1,
+    cellClass:
+      'bg-teal-200 text-teal-950 border-teal-700/80 dark:bg-teal-400 dark:text-slate-950 dark:border-teal-700',
+    swatchClass: 'bg-teal-300 border-teal-700',
   },
   pantry: {
     label: 'Pantry',
@@ -287,6 +328,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
   currentUserRole = 'admin',
   onUpdateAsset,
   onRefreshAssets,
+  onRefreshUsers,
 }) => {
   const canManage = currentUserRole === 'superadmin' || currentUserRole === 'admin';
 
@@ -315,7 +357,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
   const [draftRows, setDraftRows] = useState(12);
   const [draftCols, setDraftCols] = useState(13);
   const [draftCells, setDraftCells] = useState<SeatingCell[]>([]);
-  const [gridDensity, setGridDensity] = useState<'normal' | 'compact'>('normal');
+  const [gridDensity, setGridDensity] = useState<'normal' | 'compact' | 'mini'>('normal');
   const [hoverCoord, setHoverCoord] = useState<{ row: number; col: number } | null>(null);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [syncDeskToAssetsOnSave, setSyncDeskToAssetsOnSave] = useState(true);
@@ -553,16 +595,8 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
     return map;
   }, [users]);
 
-  const getAssetsForCell = useCallback(
+  const getUserAssetsForCell = useCallback(
     (cell: SeatingCell): Asset[] => {
-      if (cell.kind === 'server_room') {
-        return assets.filter(
-          (a) =>
-            (a.type === 'server' || a.type === 'switch') &&
-            ((a.locationDesk || '').toLowerCase().includes('server') ||
-              (a.locationDesk || '').toLowerCase().includes('rack'))
-        );
-      }
       if (cell.assignedUserId && assetsByUserId.has(cell.assignedUserId)) {
         return assetsByUserId.get(cell.assignedUserId) || [];
       }
@@ -571,7 +605,30 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
       }
       return [];
     },
-    [assets, assetsByUserId, assetsByUserName]
+    [assetsByUserId, assetsByUserName]
+  );
+
+  const getServerInfraAssets = useCallback((): Asset[] => {
+    return assets.filter(
+      (a) =>
+        (a.type === 'server' || a.type === 'switch') &&
+        ((a.locationDesk || '').toLowerCase().includes('server') ||
+          (a.locationDesk || '').toLowerCase().includes('rack'))
+    );
+  }, [assets]);
+
+  const getAssetsForCell = useCallback(
+    (cell: SeatingCell): Asset[] => {
+      const userAssets = getUserAssetsForCell(cell);
+      if (cell.kind === 'server_room') {
+        const infra = getServerInfraAssets();
+        if (userAssets.length === 0) return infra;
+        const seen = new Set(userAssets.map((a) => a.id));
+        return [...userAssets, ...infra.filter((a) => !seen.has(a.id))];
+      }
+      return userAssets;
+    },
+    [getUserAssetsForCell, getServerInfraAssets]
   );
 
   // Map occupied coordinates to prevent overlapping cells
@@ -623,20 +680,23 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
   // Floor statistics
   const floorStats = useMemo(() => {
     const seats = draftCells.filter((c) => c.kind === 'seat');
-    const occupied = seats.filter((c) => Boolean(c.assignedUserId || c.assignedUserName));
-    const vacant = seats.length - occupied.length;
+    const occupiedSeats = seats.filter((c) => Boolean(c.assignedUserId || c.assignedUserName));
+    const occupiedRooms = draftCells.filter(
+      (c) => c.kind !== 'seat' && isAssignableCellKind(c.kind) && Boolean(c.assignedUserId || c.assignedUserName)
+    );
+    const vacant = seats.length - occupiedSeats.length;
     const seenAssetIds = new Set<string>();
-    for (const s of occupied) {
-      for (const a of getAssetsForCell(s)) seenAssetIds.add(a.id);
+    for (const s of [...occupiedSeats, ...occupiedRooms]) {
+      for (const a of getUserAssetsForCell(s)) seenAssetIds.add(a.id);
     }
     return {
       placedSeats: seats.length,
-      occupiedSeats: occupied.length,
+      occupiedSeats: occupiedSeats.length + occupiedRooms.length,
       vacantSeats: vacant,
       assignedAssetCount: seenAssetIds.size,
       capacity: activeFloor?.seatingCapacity || 0,
     };
-  }, [draftCells, getAssetsForCell, activeFloor]);
+  }, [draftCells, getUserAssetsForCell, activeFloor]);
 
   // Helper: check if a rectangle fits within grid without colliding with other cells
   const canPlaceRect = (
@@ -1318,8 +1378,11 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
       });
       setBuildings((prev) => prev.map((b) => (b.id === res.building.id ? res.building : b)));
       setHasUnsavedChanges(false);
-      if (res.syncedAssetsCount && res.syncedAssetsCount > 0 && onRefreshAssets) {
+      if (onRefreshAssets) {
         await onRefreshAssets();
+      }
+      if (onRefreshUsers) {
+        await onRefreshUsers();
       }
       setFeedback({
         type: 'success',
@@ -1334,9 +1397,9 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
     }
   };
 
-  // Assign user to selected seat (and auto-save immediately if not in bulk design mode)
+  // Assign user to selected seat, meeting cabin, server room, or reception (auto-saves immediately if not in bulk design mode)
   const handleAssignUserToSeat = async (userId: string) => {
-    if (!selectedCell || selectedCell.kind !== 'seat') return;
+    if (!selectedCell || !isAssignableCellKind(selectedCell.kind)) return;
     const emp = usersById.get(userId);
     const nextCells = draftCells.map((c) => {
       if (c.id === selectedCell.id) {
@@ -1366,9 +1429,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
     setAssigningAssetBusy(true);
     setFeedback(null);
     try {
-      const deskString = `${activeBuilding?.name || ''} • ${activeFloor?.name || ''}${
-        selectedCell.seatCode ? ` • ${selectedCell.seatCode}` : ''
-      }`.trim();
+      const deskString = formatCellDeskLabel(activeBuilding?.name, activeFloor?.name, selectedCell);
 
       await onUpdateAsset(quickAssignAssetId, {
         assignedUserId: targetUserId,
@@ -1382,7 +1443,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
       setQuickAssignAssetId('');
       setFeedback({
         type: 'success',
-        text: `Assigned asset ${quickAssignAssetId} to ${targetName} at ${selectedCell.seatCode || 'selected desk'}.`,
+        text: `Assigned asset ${quickAssignAssetId} to ${targetName} at ${selectedCell.seatCode || selectedCell.label || ZONE_META[selectedCell.kind].label}.`,
       });
     } catch (err: any) {
       setFeedback({ type: 'error', text: err?.message || 'Failed to assign asset.' });
@@ -1745,18 +1806,24 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
     }> = [];
 
     for (const flr of targetFloors) {
-      const seatCells = flr.cells.filter((c) => c.kind === 'seat');
-      for (const cell of seatCells) {
+      const assignableCells = flr.cells.filter(
+        (c) =>
+          c.kind === 'seat' ||
+          (isAssignableCellKind(c.kind) && Boolean(c.assignedUserId || c.assignedUserName))
+      );
+      for (const cell of assignableCells) {
         const isOccupied = Boolean(cell.assignedUserId || cell.assignedUserName);
         if (!showEmptyInTable && !isOccupied) continue;
         const emp = cell.assignedUserId ? usersById.get(cell.assignedUserId) : undefined;
-        const cellAssets = getAssetsForCell(cell);
+        const cellAssets = getUserAssetsForCell(cell);
         const summary = summarizeUserAssets(cellAssets);
 
         if (normalizedSearch) {
           const hit =
             flr.name.toLowerCase().includes(normalizedSearch) ||
             (cell.seatCode || '').toLowerCase().includes(normalizedSearch) ||
+            (cell.label || '').toLowerCase().includes(normalizedSearch) ||
+            ZONE_META[cell.kind].label.toLowerCase().includes(normalizedSearch) ||
             (cell.assignedUserName || '').toLowerCase().includes(normalizedSearch) ||
             (emp?.employeeCode || '').toLowerCase().includes(normalizedSearch) ||
             (emp?.email || '').toLowerCase().includes(normalizedSearch) ||
@@ -1827,15 +1894,26 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
         : [];
 
     for (const flr of floorsToExport) {
-      for (const cell of flr.cells.filter((c) => c.kind === 'seat')) {
+      const exportCells = flr.cells.filter(
+        (c) =>
+          c.kind === 'seat' ||
+          (isAssignableCellKind(c.kind) && Boolean(c.assignedUserId || c.assignedUserName))
+      );
+      for (const cell of exportCells) {
         const isOcc = Boolean(cell.assignedUserId || cell.assignedUserName);
         const emp = cell.assignedUserId ? usersById.get(cell.assignedUserId) : undefined;
-        const cellAssets = getAssetsForCell(cell);
+        const cellAssets = getUserAssetsForCell(cell);
+        const deskOrZone =
+          cell.kind === 'seat'
+            ? cell.seatCode || `R${cell.row + 1}C${cell.col + 1}`
+            : cell.seatCode
+            ? `${cell.label || ZONE_META[cell.kind].label} (${cell.seatCode})`
+            : cell.label || ZONE_META[cell.kind].label;
         const cols = [
           org?.name || '',
           activeBuilding.name,
           flr.name,
-          cell.seatCode || `R${cell.row + 1}C${cell.col + 1}`,
+          deskOrZone,
           isOcc ? 'Occupied' : 'Empty',
           cell.assignedUserName || '',
           emp?.employeeCode || '',
@@ -1899,8 +1977,13 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
               matrix[r][c] = label;
             }
           }
+        } else if (isAssignableCellKind(cell.kind) && (cell.assignedUserId || cell.assignedUserName)) {
+          const cellAssets = getUserAssetsForCell(cell);
+          const codeTag = cell.seatCode ? ` [${cell.seatCode}]` : '';
+          const assetTag = cellAssets.length > 0 ? ` (${summarizeUserAssets(cellAssets)})` : '';
+          matrix[cell.row][cell.col] = `${label}${codeTag} — ${cell.assignedUserName || 'Assigned'}${assetTag}`;
         } else {
-          matrix[cell.row][cell.col] = label;
+          matrix[cell.row][cell.col] = cell.seatCode ? `${label} [${cell.seatCode}]` : label;
         }
       }
     }
@@ -1932,23 +2015,29 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
 
     // Compact Seated Employee & Inventory Reference below the visual map
     const seatedCells = draftCells
-      .filter((c) => c.kind === 'seat' && (c.assignedUserId || c.assignedUserName))
-      .sort((a, b) => (a.seatCode || '').localeCompare(b.seatCode || ''));
+      .filter((c) => isAssignableCellKind(c.kind) && (c.assignedUserId || c.assignedUserName))
+      .sort((a, b) => (a.seatCode || a.label || '').localeCompare(b.seatCode || b.label || ''));
 
     if (seatedCells.length > 0) {
       lines.push('');
       lines.push('');
       lines.push(
-        ['Desk Code', 'Grid Pos', 'Employee Name', 'Employee Code', 'Assigned Asset Count', 'Assigned IT Inventory']
+        ['Desk / Room', 'Grid Pos', 'Employee Name', 'Employee Code', 'Assigned Asset Count', 'Assigned IT Inventory']
           .map(escapeCsvCell)
           .join(',')
       );
       for (const cell of seatedCells) {
         const emp = cell.assignedUserId ? usersById.get(cell.assignedUserId) : undefined;
-        const cellAssets = getAssetsForCell(cell);
+        const cellAssets = getUserAssetsForCell(cell);
+        const deskOrRoom =
+          cell.kind === 'seat'
+            ? cell.seatCode || `R${cell.row + 1}C${cell.col + 1}`
+            : cell.seatCode
+            ? `${cell.label || ZONE_META[cell.kind].label} (${cell.seatCode})`
+            : cell.label || ZONE_META[cell.kind].label;
         lines.push(
           [
-            cell.seatCode || `R${cell.row + 1}C${cell.col + 1}`,
+            deskOrRoom,
             `R${cell.row + 1}C${cell.col + 1}`,
             cell.assignedUserName || '',
             emp?.employeeCode || '',
@@ -2029,6 +2118,8 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
           return 'background:#94a3b8;color:#0f172a;border:1.5px solid #334155;';
         case 'server_room':
           return 'background:#67e8f9;color:#0f172a;border:1.5px solid #0e7490;';
+        case 'reception':
+          return 'background:#99f6e4;color:#0f172a;border:1.5px solid #0f766e;';
         case 'pantry':
           return 'background:#ffffff;color:#0f172a;border:1.5px solid #334155;';
         case 'washroom_m':
@@ -2062,7 +2153,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
 
         if (cell.kind === 'seat') {
           const isOcc = Boolean(cell.assignedUserId || cell.assignedUserName);
-          const cellAssets = getAssetsForCell(cell);
+          const cellAssets = getUserAssetsForCell(cell);
           const style = getPrintStyle(cell, isOcc);
           const mainLabel = isOcc ? escapeHtml(cell.assignedUserName || 'Assigned') : 'Empty';
           const subParts: string[] = [];
@@ -2073,7 +2164,14 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
         } else {
           const style = getPrintStyle(cell, false);
           const label = escapeHtml(cell.label || ZONE_META[cell.kind].label);
-          rowCellsHtml += `<td${spanAttrs} style="${style}" class="cell zone"><div class="lbl">${label}</div></td>`;
+          const isOccRoom = isAssignableCellKind(cell.kind) && Boolean(cell.assignedUserId || cell.assignedUserName);
+          const roomUserAssets = isOccRoom ? getUserAssetsForCell(cell) : [];
+          const subParts: string[] = [];
+          if (isOccRoom) subParts.push(escapeHtml(cell.assignedUserName || 'Assigned'));
+          if (cell.seatCode) subParts.push(escapeHtml(cell.seatCode));
+          if (isOccRoom && roomUserAssets.length > 0) subParts.push(`${roomUserAssets.length} IT`);
+          const subLine = subParts.length > 0 ? `<div class="sub">${subParts.join(' · ')}</div>` : '';
+          rowCellsHtml += `<td${spanAttrs} style="${style}" class="cell zone"><div class="lbl">${label}</div>${subLine}</td>`;
         }
       }
       tableRowsHtml += `<tr>${rowCellsHtml}</tr>`;
@@ -2084,8 +2182,8 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
       Array.from({ length: boundCols }, (_, i) => `<th class="rc-hdr">C${i + 1}</th>`).join('');
 
     const seatedCells = draftCells
-      .filter((c) => c.kind === 'seat' && (c.assignedUserId || c.assignedUserName))
-      .sort((a, b) => (a.seatCode || '').localeCompare(b.seatCode || ''));
+      .filter((c) => isAssignableCellKind(c.kind) && (c.assignedUserId || c.assignedUserName))
+      .sort((a, b) => (a.seatCode || a.label || '').localeCompare(b.seatCode || b.label || ''));
 
     const rosterHtml =
       seatedCells.length > 0
@@ -2095,7 +2193,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
         <table class="roster-table">
           <thead>
             <tr>
-              <th>Desk</th>
+              <th>Desk / Room</th>
               <th>Employee</th>
               <th>Code</th>
               <th>Assigned IT Inventory</th>
@@ -2105,9 +2203,15 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
             ${seatedCells
               .map((cell) => {
                 const emp = cell.assignedUserId ? usersById.get(cell.assignedUserId) : undefined;
-                const cellAssets = getAssetsForCell(cell);
+                const cellAssets = getUserAssetsForCell(cell);
+                const deskOrRoom =
+                  cell.kind === 'seat'
+                    ? cell.seatCode || `R${cell.row + 1}C${cell.col + 1}`
+                    : cell.seatCode
+                    ? `${cell.label || ZONE_META[cell.kind].label} (${cell.seatCode})`
+                    : cell.label || ZONE_META[cell.kind].label;
                 return `<tr>
-                  <td class="mono">${escapeHtml(cell.seatCode || `R${cell.row + 1}C${cell.col + 1}`)}</td>
+                  <td class="mono">${escapeHtml(deskOrRoom)}</td>
                   <td><strong>${escapeHtml(cell.assignedUserName || '')}</strong></td>
                   <td class="mono">${escapeHtml(emp?.employeeCode || '—')}</td>
                   <td>${escapeHtml(summarizeUserAssets(cellAssets) || 'No IT assets assigned')}</td>
@@ -2176,6 +2280,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
     <span class="lg-item"><span class="sw" style="background:#fde047;"></span>Empty Seat / Conference</span>
     <span class="lg-item"><span class="sw" style="background:#94a3b8;"></span>Lift</span>
     <span class="lg-item"><span class="sw" style="background:#67e8f9;"></span>Server Room</span>
+    <span class="lg-item"><span class="sw" style="background:#99f6e4;"></span>Reception</span>
     <span class="lg-item"><span class="sw" style="background:#2563eb;"></span>Washroom (Men)</span>
     <span class="lg-item"><span class="sw" style="background:#d946ef;"></span>Washroom (Women)</span>
     <span class="lg-item"><span class="sw" style="background:#dc2626;"></span>Wall</span>
@@ -2246,8 +2351,8 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
       });
   }, [assets]);
 
-  const cellW = gridDensity === 'compact' ? 68 : 92;
-  const cellH = gridDensity === 'compact' ? 34 : 42;
+  const cellW = gridDensity === 'mini' ? 48 : gridDensity === 'compact' ? 68 : 92;
+  const cellH = gridDensity === 'mini' ? 24 : gridDensity === 'compact' ? 34 : 42;
 
   const applyDraftRows = (rawVal: number) => {
     const next = Math.max(4, Math.min(150, Math.floor(rawVal) || 4));
@@ -2487,6 +2592,32 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 flex-wrap">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search user, desk, room..."
+                className="w-44 pl-8 pr-2.5 py-1 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-cyan-500/40"
+              />
+            </div>
+            {canManage && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDesignMode((prev) => !prev);
+                  setActiveTool('select');
+                }}
+                className={`flex items-center gap-1 px-2.5 py-1 text-xs font-semibold rounded-lg border cursor-pointer transition-colors ${
+                  designMode
+                    ? 'bg-cyan-600 text-white border-cyan-600 hover:bg-cyan-500'
+                    : 'border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <Edit2 className="w-3.5 h-3.5" /> {designMode ? 'Exit Designer' : 'Design Layout'}
+              </button>
+            )}
             <button
               type="button"
               onClick={openCopyFloorModal}
@@ -3295,7 +3426,36 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                       >
                         Compact
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => setGridDensity('mini')}
+                        className={`px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${
+                          gridDensity === 'mini'
+                            ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white'
+                            : 'text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        Mini
+                      </button>
                     </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setIsFullScreen((prev) => !prev)}
+                      className="p-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 hover:border-cyan-500 cursor-pointer transition-colors"
+                      title={
+                        isFullScreen
+                          ? `Restore ${activeFloor.name} Floor Schema`
+                          : `Maximize ${activeFloor.name} Floor Schema in browser`
+                      }
+                      aria-label={
+                        isFullScreen
+                          ? `Restore ${activeFloor.name} Floor Schema`
+                          : `Maximize ${activeFloor.name} Floor Schema in browser`
+                      }
+                    >
+                      {isFullScreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                    </button>
                   </div>
                 </div>
 
@@ -3406,7 +3566,9 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                                   }`
                                 : `Empty Desk (${cell.seatCode || 'Unlabeled'}) — Click to assign employee or Ctrl+Click to multi-select`
                             }
-                            className={`absolute border px-1.5 py-0.5 text-left flex flex-col justify-center overflow-hidden transition-colors cursor-pointer select-none ${
+                            className={`absolute border ${
+                              gridDensity === 'mini' ? 'px-1 py-0' : 'px-1.5 py-0.5'
+                            } text-left flex flex-col justify-center overflow-hidden transition-colors cursor-pointer select-none ${
                               isOccupied
                                 ? 'bg-white text-slate-900 border-slate-700/80 hover:bg-cyan-50/70 dark:bg-slate-800 dark:text-slate-100 dark:border-slate-500 dark:hover:bg-slate-700/80'
                                 : 'bg-yellow-300 text-slate-950 border-slate-600/80 hover:bg-yellow-200 dark:bg-amber-300 dark:text-slate-950 dark:border-slate-700'
@@ -3418,31 +3580,45 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                                 : ''
                             }`}
                           >
-                            <div className="flex items-center justify-between gap-1 w-full">
-                              <span className={`${gridDensity === 'compact' ? 'text-[10px]' : 'text-[11px]'} font-semibold leading-tight truncate`}>
+                            <div className="flex items-center justify-between gap-0.5 w-full">
+                              <span
+                                className={`${
+                                  gridDensity === 'mini'
+                                    ? 'text-[8px]'
+                                    : gridDensity === 'compact'
+                                    ? 'text-[10px]'
+                                    : 'text-[11px]'
+                                } font-semibold leading-tight truncate`}
+                              >
                                 {isOccupied ? cell.assignedUserName : 'Empty'}
                               </span>
                               {isOccupied && cellAssets.length > 0 && (
-                                <span className="text-[9px] font-mono font-bold text-cyan-800 dark:text-cyan-300 shrink-0 tabular-nums">
+                                <span
+                                  className={`${
+                                    gridDensity === 'mini' ? 'text-[7px]' : 'text-[9px]'
+                                  } font-mono font-bold text-cyan-800 dark:text-cyan-300 shrink-0 tabular-nums`}
+                                >
                                   {cellAssets.length}
                                 </span>
                               )}
                             </div>
-                            <div className="flex items-center justify-between gap-1 w-full">
-                              <span className="text-[9px] font-mono opacity-70 truncate">
-                                {cell.seatCode || ''}
-                              </span>
-                              {isOccupied && cellAssets.length > 0 && gridDensity === 'normal' && (
-                                <span className="text-[8px] text-slate-500 dark:text-slate-400 truncate max-w-[65%]">
-                                  {summaryText}
+                            {gridDensity !== 'mini' && (
+                              <div className="flex items-center justify-between gap-1 w-full">
+                                <span className="text-[9px] font-mono opacity-70 truncate">
+                                  {cell.seatCode || ''}
                                 </span>
-                              )}
-                            </div>
+                                {isOccupied && cellAssets.length > 0 && gridDensity === 'normal' && (
+                                  <span className="text-[8px] text-slate-500 dark:text-slate-400 truncate max-w-[65%]">
+                                    {summaryText}
+                                  </span>
+                                )}
+                              </div>
+                            )}
                           </button>
                         );
                       }
 
-                      // Structural / Room Zone
+                      // Structural / Room Zone (with optional Employee & Asset overlay for Meeting Cabin, Server Room, Reception)
                       const meta = ZONE_META[cell.kind] || ZONE_META.custom_zone;
                       const customStyle =
                         cell.kind === 'custom_zone' && cell.customColor
@@ -3451,6 +3627,17 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                               color: getReadableTextColor(cell.customColor),
                             }
                           : undefined;
+                      const canHaveUser = isAssignableCellKind(cell.kind);
+                      const isRoomOccupied = canHaveUser && Boolean(cell.assignedUserId || cell.assignedUserName);
+                      const roomUserAssets = isRoomOccupied ? getUserAssetsForCell(cell) : [];
+                      const roomSummary = roomUserAssets.length > 0 ? summarizeUserAssets(roomUserAssets) : '';
+                      const roomTitleText = isRoomOccupied
+                        ? `${cell.label || meta.label}${cell.seatCode ? ` (${cell.seatCode})` : ''} — ${
+                            cell.assignedUserName
+                          }${roomSummary ? ` · ${roomSummary}` : ''}`
+                        : `${cell.label || meta.label}${cell.seatCode ? ` (${cell.seatCode})` : ''}${
+                            canHaveUser ? ' — Click to assign employee & IT assets' : ''
+                          }`;
 
                       return (
                         <button
@@ -3468,7 +3655,10 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                             ...posStyle,
                             ...customStyle,
                           }}
-                          className={`absolute border px-2 py-1 flex items-center justify-center text-center font-bold text-xs leading-tight transition-colors cursor-pointer select-none ${
+                          title={roomTitleText}
+                          className={`absolute border ${
+                            gridDensity === 'mini' ? 'px-1 py-0' : 'px-2 py-1'
+                          } flex flex-col items-center justify-center text-center leading-tight overflow-hidden transition-colors cursor-pointer select-none ${
                             customStyle ? 'border-slate-700/70' : meta.cellClass
                           } ${
                             isSelected
@@ -3478,7 +3668,32 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                               : ''
                           }`}
                         >
-                          <span className="truncate">{cell.label || meta.label}</span>
+                          <span
+                            className={`font-bold truncate max-w-full ${
+                              gridDensity === 'mini'
+                                ? 'text-[8px]'
+                                : gridDensity === 'compact'
+                                ? 'text-[10px]'
+                                : 'text-xs'
+                            }`}
+                          >
+                            {cell.label || meta.label}
+                          </span>
+                          {isRoomOccupied && (
+                            <span
+                              className={`truncate max-w-full font-medium opacity-90 ${
+                                gridDensity === 'mini' ? 'text-[7px]' : 'text-[10px]'
+                              }`}
+                            >
+                              {cell.assignedUserName}
+                              {roomUserAssets.length > 0 ? ` (${roomUserAssets.length})` : ''}
+                            </span>
+                          )}
+                          {!isRoomOccupied && cell.seatCode && gridDensity !== 'mini' && (
+                            <span className="text-[9px] font-mono opacity-75 truncate max-w-full">
+                              {cell.seatCode}
+                            </span>
+                          )}
                         </button>
                       );
                     })}
@@ -3965,16 +4180,26 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                     );
                   })()
                 ) : (
-                  /* Structural Room / Zone Inspector */
+                  /* Structural Room / Zone Inspector (with User & Asset Assignment for Meeting Cabin, Server Room & Reception) */
                   (() => {
-                    const zoneAssets = getAssetsForCell(selectedCell);
+                    const canAssignUserHere = isAssignableCellKind(selectedCell.kind);
+                    const roomEmp = selectedCell.assignedUserId
+                      ? usersById.get(selectedCell.assignedUserId)
+                      : undefined;
+                    const isRoomOccupied = Boolean(selectedCell.assignedUserId || selectedCell.assignedUserName);
+                    const assignedUserAssets = canAssignUserHere ? getUserAssetsForCell(selectedCell) : [];
+                    const serverInfraAssets = selectedCell.kind === 'server_room' ? getServerInfraAssets() : [];
+
                     return (
                       <div className="space-y-4">
                         <div className="flex items-start justify-between gap-2 pb-3 border-b border-slate-200 dark:border-slate-800">
                           <div>
-                            <div className="text-xs text-slate-500 dark:text-slate-400">Floor Room / Zone</div>
+                            <div className="text-xs text-slate-500 dark:text-slate-400 font-mono">
+                              {activeBuilding.name} · {activeFloor.name}
+                            </div>
                             <h4 className="text-sm font-bold text-slate-900 dark:text-white mt-0.5">
                               {selectedCell.label || ZONE_META[selectedCell.kind].label}
+                              {selectedCell.seatCode ? ` (${selectedCell.seatCode})` : ''}
                             </h4>
                           </div>
                           {canManage && (
@@ -4001,16 +4226,39 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
 
                         {canManage && (
                           <div className="space-y-3">
-                            <div>
-                              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                                Room / Zone Label
-                              </label>
-                              <input
-                                type="text"
-                                value={selectedCell.label || ''}
-                                onChange={(e) => updateSelectedCell({ label: e.target.value })}
-                                className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
-                              />
+                            <div className={canAssignUserHere ? 'grid grid-cols-2 gap-2' : ''}>
+                              <div>
+                                <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                                  Room / Zone Label
+                                </label>
+                                <input
+                                  type="text"
+                                  value={selectedCell.label || ''}
+                                  onChange={(e) => updateSelectedCell({ label: e.target.value })}
+                                  placeholder={ZONE_META[selectedCell.kind].label}
+                                  className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                                />
+                              </div>
+                              {canAssignUserHere && (
+                                <div>
+                                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                                    Room / Desk Code
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={selectedCell.seatCode || ''}
+                                    onChange={(e) => updateSelectedCell({ seatCode: e.target.value })}
+                                    placeholder={
+                                      selectedCell.kind === 'meeting_cabin'
+                                        ? 'e.g. MC-01'
+                                        : selectedCell.kind === 'server_room'
+                                        ? 'e.g. SR-01'
+                                        : 'e.g. REC-01'
+                                    }
+                                    className="w-full px-2.5 py-1.5 text-xs font-mono bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                                  />
+                                </div>
+                              )}
                             </div>
 
                             <div className="grid grid-cols-2 gap-2">
@@ -4073,19 +4321,164 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                           </div>
                         )}
 
+                        {/* Employee & IT Inventory Assignment for Meeting Cabin, Server Room, Reception */}
+                        {canAssignUserHere && (
+                          <>
+                            <div className="space-y-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+                              <div className="flex items-center justify-between">
+                                <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                                  <UserIcon className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+                                  Assigned Employee
+                                </span>
+                                {isRoomOccupied && canManage && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleAssignUserToSeat('')}
+                                    className="text-[11px] font-medium text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                                  >
+                                    Unassign
+                                  </button>
+                                )}
+                              </div>
+
+                              {isRoomOccupied ? (
+                                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-1">
+                                  <div className="text-xs font-bold text-slate-900 dark:text-white">
+                                    {selectedCell.assignedUserName}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-1.5">
+                                    {roomEmp?.employeeCode && <span className="font-mono">{roomEmp.employeeCode}</span>}
+                                    {roomEmp?.employeeCode && roomEmp?.title && <span aria-hidden="true">·</span>}
+                                    {roomEmp?.title && <span>{roomEmp.title}</span>}
+                                  </div>
+                                  {roomEmp?.email && (
+                                    <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                                      {roomEmp.email}
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950/50 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-400">
+                                  No employee currently assigned to this {ZONE_META[selectedCell.kind].label.toLowerCase()}.
+                                </div>
+                              )}
+
+                              {canManage && (
+                                <div className="pt-1">
+                                  <SearchableEmployeeSelect
+                                    users={selectableEmployees}
+                                    selectedUserId={selectedCell.assignedUserId || ''}
+                                    onSelect={(user) => handleAssignUserToSeat(user ? user.id : '')}
+                                    allowUnassigned={true}
+                                    unassignedLabel="Unassigned"
+                                    unassignedSublabel={`Clear employee from this ${ZONE_META[selectedCell.kind].label.toLowerCase()}`}
+                                    align="right"
+                                    placeholder="Search user by name, email, code..."
+                                  />
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="space-y-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+                              <div className="flex items-center justify-between">
+                                <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                                  <HardDrive className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+                                  Assigned IT Inventory
+                                </span>
+                                <span className="text-xs font-mono font-semibold text-cyan-700 dark:text-cyan-400 tabular-nums">
+                                  {assignedUserAssets.length} item{assignedUserAssets.length === 1 ? '' : 's'}
+                                </span>
+                              </div>
+
+                              {assignedUserAssets.length > 0 && (
+                                <div className="text-xs font-medium text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-2">
+                                  {summarizeUserAssets(assignedUserAssets)}
+                                </div>
+                              )}
+
+                              {assignedUserAssets.length === 0 ? (
+                                <p className="text-xs text-slate-500 dark:text-slate-400">
+                                  {isRoomOccupied
+                                    ? 'No IT assets are currently assigned to this employee.'
+                                    : `Assign an employee to this ${ZONE_META[selectedCell.kind].label.toLowerCase()} to manage their IT assets.`}
+                                </p>
+                              ) : (
+                                <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
+                                  {assignedUserAssets.map((a) => (
+                                    <div
+                                      key={a.id}
+                                      className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 flex items-start justify-between gap-2"
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                                          {a.name}
+                                        </div>
+                                        <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                                          {a.id} · {a.type} · {a.serialNumber || a.model}
+                                        </div>
+                                      </div>
+                                      {canManage && onUpdateAsset && (
+                                        <button
+                                          type="button"
+                                          disabled={assigningAssetBusy}
+                                          onClick={() => handleUnassignAssetFromUser(a)}
+                                          className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer shrink-0"
+                                          title="Return asset to stock pool"
+                                        >
+                                          <Unlink className="w-3.5 h-3.5" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+
+                              {isRoomOccupied && canManage && onUpdateAsset && (
+                                <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-1.5">
+                                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                                    Assign Hardware Asset to {selectedCell.assignedUserName}
+                                  </label>
+                                  <div className="flex items-center gap-1.5">
+                                    <select
+                                      value={quickAssignAssetId}
+                                      onChange={(e) => setQuickAssignAssetId(e.target.value)}
+                                      className="flex-1 min-w-0 px-2 py-1.5 text-xs bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-slate-100"
+                                    >
+                                      <option value="">Select asset to assign...</option>
+                                      {assignableAssets.map((a) => (
+                                        <option key={a.id} value={a.id}>
+                                          [{a.assignedUserId ? 'Reassign' : 'In Stock'}] {a.id} — {a.name} ({a.type})
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <button
+                                      type="button"
+                                      disabled={!quickAssignAssetId || assigningAssetBusy}
+                                      onClick={handleAssignAssetToSeatedUser}
+                                      className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white disabled:opacity-50 cursor-pointer shrink-0 flex items-center gap-1"
+                                    >
+                                      <PackagePlus className="w-3.5 h-3.5" /> Assign
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          </>
+                        )}
+
                         {selectedCell.kind === 'server_room' && (
                           <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
                             <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
                               <Server className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
-                              Server Room Infrastructure ({zoneAssets.length})
+                              Server Room Infrastructure ({serverInfraAssets.length})
                             </div>
-                            {zoneAssets.length === 0 ? (
+                            {serverInfraAssets.length === 0 ? (
                               <p className="text-xs text-slate-500 dark:text-slate-400">
                                 No server/switch hardware tagged to Server Room or Rack yet.
                               </p>
                             ) : (
                               <div className="space-y-1.5">
-                                {zoneAssets.map((a) => (
+                                {serverInfraAssets.map((a) => (
                                   <div
                                     key={a.id}
                                     className="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/50 text-xs"
@@ -4190,9 +4583,20 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
                           >
                             <td className="py-2.5 px-3 whitespace-nowrap">
                               <div className="font-mono font-semibold text-slate-900 dark:text-white">
-                                {row.cell.seatCode || `R${row.cell.row + 1}C${row.cell.col + 1}`}
+                                {row.cell.kind === 'seat'
+                                  ? row.cell.seatCode || `R${row.cell.row + 1}C${row.cell.col + 1}`
+                                  : row.cell.seatCode
+                                  ? `${row.cell.label || ZONE_META[row.cell.kind].label} (${row.cell.seatCode})`
+                                  : row.cell.label || ZONE_META[row.cell.kind].label}
                               </div>
-                              <div className="text-[11px] text-slate-500 dark:text-slate-400">{row.floorName}</div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                                <span>{row.floorName}</span>
+                                {row.cell.kind !== 'seat' && (
+                                  <span className="px-1.5 py-0.2 rounded bg-cyan-50 dark:bg-cyan-950/60 text-cyan-700 dark:text-cyan-300 text-[10px] font-medium">
+                                    {ZONE_META[row.cell.kind].shortLabel}
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="py-2.5 px-3">
                               {isOccupied ? (

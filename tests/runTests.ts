@@ -1947,6 +1947,147 @@ async function runTestSuite() {
           (!assetWithOwner || syncedAsset?.locationDesk === 'Campus House 1 • Floor 1 • F1-D01')
       );
 
+      // 4b. Assign users to Meeting Cabin, Server Room & Reception and verify sync to Users, Assets & Tickets
+      const allUsersForRooms = db.get('users') || [];
+      const roomUser1 = allUsersForRooms.find((u) => u.id !== seatedUser.id && u.role === 'technician') || tech;
+      const roomUser2 =
+        allUsersForRooms.find((u) => u.id !== seatedUser.id && u.id !== roomUser1.id && u.role === 'requester') ||
+        requester ||
+        superadmin;
+      const roomUser3 =
+        allUsersForRooms.find(
+          (u) => u.id !== seatedUser.id && u.id !== roomUser1.id && u.id !== roomUser2.id
+        ) || superadmin;
+
+      // Create an asset assigned to roomUser2 (Reception) to test live desk sync from Reception cell
+      const receptionAssetRes = await fetch(`${baseUrl}/api/assets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          name: 'Reception Front Desk PC',
+          type: 'desktop',
+          serialNumber: 'SN-REC-001',
+          model: 'OptiPlex 7010',
+          manufacturer: 'Dell',
+          assignedUserId: roomUser2.id,
+          assignedUserName: roomUser2.name,
+          assignedToUserId: roomUser2.id,
+          assignedToUserName: roomUser2.name,
+          locationDesk: 'Assigned Desk',
+          organizationId: primaryOrg.id,
+        }),
+      });
+      const receptionAsset = (await receptionAssetRes.json()) as any;
+
+      const roomCells = [
+        ...updatedCells,
+        {
+          id: 'cell-mc-assigned',
+          row: 4,
+          col: 0,
+          rowSpan: 2,
+          colSpan: 2,
+          kind: 'meeting_cabin',
+          label: 'Meeting Cabin 1',
+          seatCode: 'MC-01',
+          assignedUserId: roomUser1.id,
+          assignedUserName: roomUser1.name,
+        },
+        {
+          id: 'cell-sr-assigned',
+          row: 4,
+          col: 3,
+          rowSpan: 1,
+          colSpan: 2,
+          kind: 'server_room',
+          label: 'Server Room',
+          seatCode: 'SR-01',
+          assignedUserId: roomUser3.id,
+          assignedUserName: roomUser3.name,
+        },
+        {
+          id: 'cell-rec-assigned',
+          row: 4,
+          col: 6,
+          rowSpan: 1,
+          colSpan: 2,
+          kind: 'reception',
+          label: 'Reception',
+          seatCode: 'REC-01',
+          assignedUserId: roomUser2.id,
+          assignedUserName: roomUser2.name,
+        },
+      ];
+
+      const patchRoomsRes = await fetch(`${baseUrl}/api/seating/buildings/${createdBldg.id}/floors/${floor1.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          cells: roomCells,
+          syncAssetLocations: true,
+        }),
+      });
+      const patchRoomsJson = (await patchRoomsRes.json()) as any;
+      const savedRecCell = (patchRoomsJson.floor?.cells || []).find((c: any) => c.kind === 'reception');
+      const savedMcCell = (patchRoomsJson.floor?.cells || []).find((c: any) => c.id === 'cell-mc-assigned');
+      const savedSrCell = (patchRoomsJson.floor?.cells || []).find((c: any) => c.id === 'cell-sr-assigned');
+      assert(
+        'Meeting Cabin, Server Room, and Reception persist assigned users on floor plan',
+        patchRoomsRes.status === 200 &&
+          savedMcCell?.assignedUserId === roomUser1.id &&
+          savedSrCell?.assignedUserId === roomUser3.id &&
+          savedRecCell?.assignedUserId === roomUser2.id
+      );
+
+      // Verify GET /api/users reflects Seating & Floor Plan desk/room numbers
+      const usersCheckRes = await fetch(`${baseUrl}/api/users`, {
+        headers: { 'x-user-id': superadmin.id },
+      });
+      const usersCheckList = (await usersCheckRes.json()) as any[];
+      const checkedSeatedUser = usersCheckList.find((u) => u.id === seatedUser.id);
+      const checkedRecUser = usersCheckList.find((u) => u.id === roomUser2.id);
+      const checkedMcUser = usersCheckList.find((u) => u.id === roomUser1.id);
+      assert(
+        'GET /api/users shows synced Seating & Floor Plan desk/room numbers for Desk, Meeting Cabin & Reception users',
+        usersCheckRes.status === 200 &&
+          checkedSeatedUser?.assignedDeskNo === 'Campus House 1 • Floor 1 • F1-D01' &&
+          checkedMcUser?.assignedDeskNo === 'Campus House 1 • Floor 1 • Meeting Cabin 1 (MC-01)' &&
+          checkedRecUser?.assignedDeskNo === 'Campus House 1 • Floor 1 • Reception (REC-01)'
+      );
+
+      // Verify GET /api/assets shows synced Reception desk number on user's asset
+      const assetsCheckRes = await fetch(`${baseUrl}/api/assets`, {
+        headers: { 'x-user-id': superadmin.id },
+      });
+      const assetsCheckList = (await assetsCheckRes.json()) as any[];
+      const syncedRecAsset = assetsCheckList.find((a) => a.id === receptionAsset.id);
+      assert(
+        'GET /api/assets reflects synced Reception floor plan location on assigned hardware',
+        assetsCheckRes.status === 200 &&
+          syncedRecAsset?.locationDesk === 'Campus House 1 • Floor 1 • Reception (REC-01)'
+      );
+
+      // Verify POST /api/tickets inherits requester's Seating & Floor Plan desk number when omitted
+      const syncedTicketRes = await fetch(`${baseUrl}/api/tickets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': roomUser2.id },
+        body: JSON.stringify({
+          subject: 'Reception monitor flickering',
+          description: 'Front desk display flickers intermittently.',
+          category: 'Hardware & Workstations',
+          priority: 'normal',
+          requesterId: roomUser2.id,
+          requesterName: roomUser2.name,
+          requesterEmail: roomUser2.email,
+        }),
+      });
+      const syncedTicket = (await syncedTicketRes.json()) as any;
+      assert(
+        'POST /api/tickets automatically populates locationDesk from Seating & Floor Plan assignment',
+        syncedTicketRes.status === 201 &&
+          syncedTicket?.locationDesk === 'Campus House 1 • Floor 1 • Reception (REC-01)'
+      );
+
       // 5. Add Floor 5 with 150x150 grid and verify >150 clamps at 150
       const addFloorRes = await fetch(`${baseUrl}/api/seating/buildings/${createdBldg.id}/floors`, {
         method: 'POST',
