@@ -332,12 +332,15 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
   onRefreshUsers,
 }) => {
   const canManage =
-    currentUserRole === 'superadmin' ||
-    currentUser?.privileges?.canManageSeating === true ||
-    (currentUserRole === 'admin' && currentUser?.privileges?.canManageSeating !== false);
+    currentUserRole === 'manager'
+      ? false
+      : currentUserRole === 'superadmin' ||
+        currentUser?.privileges?.canManageSeating === true ||
+        (currentUserRole === 'admin' && currentUser?.privileges?.canManageSeating !== false);
   const canView =
     canManage ||
     currentUser?.privileges?.canViewSeating === true ||
+    currentUser?.privileges?.canManageSeating === true ||
     (Array.isArray(currentUser?.privileges?.allowedViews) &&
       currentUser.privileges.allowedViews.includes('seating-plans'));
 

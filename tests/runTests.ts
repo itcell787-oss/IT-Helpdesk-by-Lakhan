@@ -665,13 +665,13 @@ async function runTestSuite() {
     const mgr = allUsers.find((u: User) => u.role === 'manager');
     const invMgr = allUsers.find((u: User) => u.role === 'inventory_manager');
     assert('Found technician user for attendance test', Boolean(tech));
-    assert('Default Attendance & OT applies to all Staff & Technicians (superadmin, technician, manager = 3)', (() => {
+    assert('Default Attendance & OT excludes Team Manager & Inventory Manager (superadmin, technician = 2)', (() => {
       const defOv = getTechnicianAttendanceOverview({ period: 'daily' });
-      return defOv.technicians.length === 3 &&
+      return defOv.technicians.length === 2 &&
         defOv.technicians.some((t) => t.role === 'superadmin') &&
         defOv.technicians.some((t) => t.role === 'technician') &&
-        defOv.technicians.some((t) => t.role === 'manager') &&
-        Boolean(mgr && isUserAttendanceEligible(mgr)) &&
+        !defOv.technicians.some((t) => t.role === 'manager') &&
+        Boolean(mgr && !isUserAttendanceEligible(mgr)) &&
         Boolean(invMgr && !isUserAttendanceEligible(invMgr));
     })());
     if (!tech) return;
@@ -688,13 +688,13 @@ async function runTestSuite() {
     const customTech = updatedUsers.find((u: User) => u.id === tech.id)!;
     const enrolledInvMgr = updatedUsers.find((u: User) => u.role === 'inventory_manager')!;
 
-    assert('Superadmin can enroll Inventory Manager into Tech Attendance & OT (4 enrolled staff)', (() => {
+    assert('Superadmin can enroll Inventory Manager into Tech Attendance & OT (3 enrolled staff)', (() => {
       const ov = getTechnicianAttendanceOverview({ period: 'daily' });
       const invStatus = getMyAttendanceStatus(enrolledInvMgr);
       return isUserAttendanceEligible(enrolledInvMgr) &&
         invStatus.needsFirstLoginStart === true &&
         invStatus.assignedWorkHoursPerDay === 9 &&
-        ov.technicians.length === 4 &&
+        ov.technicians.length === 3 &&
         ov.technicians.some((t) => t.role === 'inventory_manager');
     })());
 
@@ -2488,6 +2488,352 @@ async function runTestSuite() {
   };
 
   await testApprovalsQueueBulkActionsAndDelete();
+
+  // -------------------------------------------------------------
+  // Test 23: Team Manager Governance, Scoped RBAC & Approval Routing
+  // -------------------------------------------------------------
+  const testTeamManagerGovernanceAndRouting = async () => {
+    console.log('\n🛡️  Running Team Manager Governance, Scoped RBAC & Approval Routing Tests...');
+    const app = express();
+    app.use(express.json());
+    app.use('/api', apiRouter);
+    const server = await new Promise<any>((resolve) => {
+      const s = app.listen(0, () => resolve(s));
+    });
+
+    try {
+      const port = (server.address() as any).port;
+      const baseUrl = `http://127.0.0.1:${port}`;
+      const allUsers = db.get('users') || [];
+      const superadmin = allUsers.find((u: User) => u.role === 'superadmin');
+      assert('Found superadmin for Team Manager governance test', Boolean(superadmin));
+      if (!superadmin) return;
+
+      // Create a regular admin to verify admin CANNOT create/edit/delete Team Managers
+      const adminRes = await fetch(`${baseUrl}/api/users`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          name: 'Regular Admin Tester',
+          email: 'regadmin.tmtest@confiancebizsol.com',
+          role: 'admin',
+          password: 'Password123!',
+        }),
+      });
+      const regAdmin = (await adminRes.json()) as User;
+      assert('Superadmin created regular admin for RBAC boundary check', adminRes.status === 201 && Boolean(regAdmin?.id));
+
+      // 1. Regular admin blocked from creating a Team Manager
+      const blockedCreateMgr = await fetch(`${baseUrl}/api/users`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': regAdmin.id },
+        body: JSON.stringify({
+          name: 'Unauthorized Manager',
+          email: 'unauth.mgr@confiancebizsol.com',
+          role: 'manager',
+          password: 'Password123!',
+        }),
+      });
+      assert('Regular admin receives 403 when attempting to create a Team Manager', blockedCreateMgr.status === 403);
+
+      // 2. Superadmin creates a Team Manager -> defaults: tickets OFF, seating OFF, assets view-only, attendance OFF
+      const createMgrRes = await fetch(`${baseUrl}/api/users`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          name: 'Rohan Team Manager',
+          email: 'rohan.tm@confiancebizsol.com',
+          role: 'manager',
+          password: 'Password123!',
+        }),
+      });
+      const teamMgr = (await createMgrRes.json()) as User;
+      assert(
+        'Superadmin creates Team Manager with default view-only assets/seating, ticket view OFF, and attendance OFF',
+        createMgrRes.status === 201 &&
+          teamMgr.role === 'manager' &&
+          teamMgr.privileges?.canViewTickets === false &&
+          teamMgr.privileges?.canManageAssets === false &&
+          teamMgr.privileges?.canManageSeating === false &&
+          !isUserAttendanceEligible(teamMgr)
+      );
+
+      // 3. Regular admin blocked from editing or deleting Team Manager
+      const blockedEditMgr = await fetch(`${baseUrl}/api/users/${teamMgr.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': regAdmin.id },
+        body: JSON.stringify({ name: 'Hacked Manager' }),
+      });
+      const blockedDeleteMgr = await fetch(`${baseUrl}/api/users/${teamMgr.id}`, {
+        method: 'DELETE',
+        headers: { 'x-user-id': regAdmin.id },
+      });
+      assert(
+        'Regular admin receives 403 when attempting to edit or delete a Team Manager',
+        blockedEditMgr.status === 403 && blockedDeleteMgr.status === 403
+      );
+
+      // 4. Create two requesters: one reporting to Rohan Team Manager, one reporting to someone else
+      const teamMemberRes = await fetch(`${baseUrl}/api/users`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          name: 'Priya Team Member',
+          email: 'priya.member@confiancebizsol.com',
+          role: 'requester',
+          managerId: teamMgr.id,
+          password: 'Password123!',
+        }),
+      });
+      const teamMember = (await teamMemberRes.json()) as User;
+
+      const outsiderRes = await fetch(`${baseUrl}/api/users`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          name: 'Outsider Requester',
+          email: 'outsider.req@confiancebizsol.com',
+          role: 'requester',
+          managerId: 'NA',
+          password: 'Password123!',
+        }),
+      });
+      const outsider = (await outsiderRes.json()) as User;
+      assert(
+        'User creation persists respective Team Manager selection (managerId)',
+        teamMemberRes.status === 201 && teamMember.managerId === teamMgr.id && outsiderRes.status === 201
+      );
+
+      // Seed 2 tickets: one for Priya (team) and one for Outsider
+      const tks = db.get('tickets') || [];
+      const teamTicketId = 'TKT-TM-TEAM-1';
+      const otherTicketId = 'TKT-TM-OTHER-1';
+      tks.push(
+        {
+          id: teamTicketId,
+          subject: 'Priya VPN Access Issue',
+          description: 'Team ticket for manager check',
+          status: 'open',
+          priority: 'high',
+          category: 'Network',
+          requesterId: teamMember.id,
+          requesterName: teamMember.name,
+          requesterEmail: teamMember.email,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          slaStatus: 'on_track',
+          comments: [],
+        } as any,
+        {
+          id: otherTicketId,
+          subject: 'Outsider Printer Issue',
+          description: 'Outsider ticket hidden from manager',
+          status: 'open',
+          priority: 'normal',
+          category: 'Hardware',
+          requesterId: outsider.id,
+          requesterName: outsider.name,
+          requesterEmail: outsider.email,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          slaStatus: 'on_track',
+          comments: [],
+        } as any
+      );
+      db.set('tickets', tks);
+
+      // 5. While Ticket View is disabled (default), Team Manager sees [] on list and 403 on detail
+      const hiddenListRes = await fetch(`${baseUrl}/api/tickets`, { headers: { 'x-user-id': teamMgr.id } });
+      const hiddenList = (await hiddenListRes.json()) as any[];
+      const hiddenDetailRes = await fetch(`${baseUrl}/api/tickets/${teamTicketId}`, { headers: { 'x-user-id': teamMgr.id } });
+      assert(
+        'Team Manager cannot view tickets when Ticket View is disabled by Super Admin',
+        hiddenListRes.status === 200 && hiddenList.length === 0 && hiddenDetailRes.status === 403
+      );
+
+      // 6. Superadmin enables Ticket View for Team Manager -> sees ONLY their team's ticket
+      await fetch(`${baseUrl}/api/users/${teamMgr.id}/privileges`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          canViewTickets: true,
+          canViewDashboard: true,
+          canViewAssets: true,
+          canViewApprovals: true,
+          canManageApprovals: true,
+          allowedViews: ['dashboard', 'tickets', 'assets', 'approvals'],
+        }),
+      });
+      const teamListRes = await fetch(`${baseUrl}/api/tickets`, { headers: { 'x-user-id': teamMgr.id } });
+      const teamList = (await teamListRes.json()) as any[];
+      const otherDetailRes = await fetch(`${baseUrl}/api/tickets/${otherTicketId}`, { headers: { 'x-user-id': teamMgr.id } });
+      assert(
+        'When Ticket View is enabled, Team Manager sees ONLY their team tickets (not other teams)',
+        teamListRes.status === 200 &&
+          teamList.some((t) => t.id === teamTicketId) &&
+          !teamList.some((t) => t.id === otherTicketId) &&
+          otherDetailRes.status === 403
+      );
+
+      // 7. Team Inventory is strictly view-only & team-scoped
+      const assetsArr = db.get('assets') || [];
+      assetsArr.push(
+        {
+          id: 'AST-TM-TEAM-1',
+          assetTag: 'CBPL-TM-01',
+          name: 'Priya ThinkPad',
+          type: 'laptop',
+          status: 'active',
+          assignedUserId: teamMember.id,
+          assignedUserName: teamMember.name,
+          assignedUserEmail: teamMember.email,
+          purchaseCost: 1450,
+          createdAt: new Date().toISOString(),
+        } as any,
+        {
+          id: 'AST-TM-OTHER-1',
+          assetTag: 'CBPL-OUT-01',
+          name: 'Outsider MacBook',
+          type: 'laptop',
+          status: 'active',
+          assignedUserId: outsider.id,
+          assignedUserName: outsider.name,
+          assignedUserEmail: outsider.email,
+          purchaseCost: 2200,
+          createdAt: new Date().toISOString(),
+        } as any
+      );
+      db.set('assets', assetsArr);
+
+      const mgrAssetsRes = await fetch(`${baseUrl}/api/assets`, { headers: { 'x-user-id': teamMgr.id } });
+      const mgrAssets = (await mgrAssetsRes.json()) as any[];
+      const mgrCreateAssetRes = await fetch(`${baseUrl}/api/assets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': teamMgr.id },
+        body: JSON.stringify({ name: 'Unauthorized Laptop', type: 'laptop', assetTag: 'UNAUTH-1' }),
+      });
+      const mgrBulkDelAssetRes = await fetch(`${baseUrl}/api/assets/bulk-delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': teamMgr.id },
+        body: JSON.stringify({ assetIds: ['AST-TM-TEAM-1'] }),
+      });
+      assert(
+        'Team Manager sees ONLY team assets (cost redacted) and cannot create or bulk-delete assets',
+        mgrAssetsRes.status === 200 &&
+          mgrAssets.some((a) => a.id === 'AST-TM-TEAM-1' && a.purchaseCost === undefined) &&
+          !mgrAssets.some((a) => a.id === 'AST-TM-OTHER-1') &&
+          mgrCreateAssetRes.status === 403 &&
+          mgrBulkDelAssetRes.status === 403
+      );
+
+      // 8. Seating & Floor Plans: blocked until Super Admin grants access, then strictly View-Only
+      const blockedSeatingRes = await fetch(`${baseUrl}/api/seating/buildings`, { headers: { 'x-user-id': teamMgr.id } });
+      assert('Team Manager blocked (403) from Seating & Floor Plans when not enabled', blockedSeatingRes.status === 403);
+
+      await fetch(`${baseUrl}/api/users/${teamMgr.id}/privileges`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          canViewTickets: true,
+          canViewDashboard: true,
+          canViewAssets: true,
+          canViewApprovals: true,
+          canManageApprovals: true,
+          canViewSeating: true,
+          canManageSeating: false,
+          allowedViews: ['dashboard', 'tickets', 'assets', 'approvals', 'seating-plans'],
+        }),
+      });
+      const viewSeatingRes = await fetch(`${baseUrl}/api/seating/buildings`, { headers: { 'x-user-id': teamMgr.id } });
+      const editSeatingRes = await fetch(`${baseUrl}/api/seating/buildings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': teamMgr.id },
+        body: JSON.stringify({ organizationId: 'org-1', name: 'Illegal Floor Plan', floorCount: 1, seatsPerFloor: 10 }),
+      });
+      assert(
+        'Team Manager gets View-Only Seating & Floor Plans (200 GET, 403 POST) when enabled by Super Admin',
+        viewSeatingRes.status === 200 && editSeatingRes.status === 403
+      );
+
+      // 9. Service Catalog approval routes directly to user's selected Team Manager (manageable via Portal & Email)
+      const catalogItems = db.get('serviceCatalog') || [];
+      const approvalItem = catalogItems.find((c: any) => c.requiresApproval) || catalogItems[0];
+      if (approvalItem) {
+        const reqPortalRes = await fetch(`${baseUrl}/api/service-catalog/request`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-user-id': teamMember.id },
+          body: JSON.stringify({
+            catalogItemId: approvalItem.id,
+            requesterId: teamMember.id,
+            requesterName: teamMember.name,
+            requesterEmail: teamMember.email,
+            formData: { justification: 'Need software license for Q4 sprint' },
+          }),
+        });
+        const reqPortalJson = (await reqPortalRes.json()) as any;
+        const createdAppr = reqPortalJson.approval;
+        assert(
+          'Service Catalog request routes approval directly to user selected Team Manager',
+          reqPortalRes.status === 201 &&
+            Boolean(createdAppr) &&
+            createdAppr.approverId === teamMgr.id &&
+            createdAppr.approverEmail?.toLowerCase() === teamMgr.email.toLowerCase()
+        );
+
+        // Team Manager sees approval in Portal Approvals Queue and can approve via Portal
+        const mgrApprListRes = await fetch(`${baseUrl}/api/approvals`, { headers: { 'x-user-id': teamMgr.id } });
+        const mgrApprList = (await mgrApprListRes.json()) as any[];
+        const decidePortalRes = await fetch(`${baseUrl}/api/approvals/${createdAppr.id}/decide`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-user-id': teamMgr.id },
+          body: JSON.stringify({ status: 'approved', notes: 'Approved by Team Manager in Portal' }),
+        });
+        assert(
+          'Team Manager views and approves team approval from Portal',
+          mgrApprListRes.status === 200 &&
+            mgrApprList.some((a) => a.id === createdAppr.id) &&
+            decidePortalRes.status === 200
+        );
+
+        // Second request approved/rejected via Email action token
+        const reqEmailRes = await fetch(`${baseUrl}/api/service-catalog/request`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-user-id': teamMember.id },
+          body: JSON.stringify({
+            catalogItemId: approvalItem.id,
+            requesterId: teamMember.id,
+            requesterName: teamMember.name,
+            requesterEmail: teamMember.email,
+            formData: { justification: 'Second request for email approval test' },
+          }),
+        });
+        const reqEmailJson = (await reqEmailRes.json()) as any;
+        const emailAppr = reqEmailJson.approval;
+        const emailActRes = await fetch(
+          `${baseUrl}/api/approvals/email-action?token=${encodeURIComponent(emailAppr.approvalToken)}&decision=rejected`
+        );
+        const refreshedEmailAppr = (db.get('approvalRequests') || []).find((a) => a.id === emailAppr.id);
+        assert(
+          'Team Manager can manage team approval directly from Email action link',
+          emailActRes.status === 200 && refreshedEmailAppr?.status === 'rejected'
+        );
+      }
+
+      // 10. Superadmin can delete the Team Manager cleanly
+      const delMgrRes = await fetch(`${baseUrl}/api/users/${teamMgr.id}`, {
+        method: 'DELETE',
+        headers: { 'x-user-id': superadmin.id },
+      });
+      assert(
+        'Superadmin can delete Team Manager cleanly',
+        delMgrRes.status === 200 && !(db.get('users') || []).some((u: User) => u.id === teamMgr.id)
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  };
+
+  await testTeamManagerGovernanceAndRouting();
 
   try {
     fs.copyFileSync('data/database.seed.json', 'data/database.json');

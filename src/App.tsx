@@ -543,11 +543,19 @@ export default function App() {
       return;
     }
 
-    // Manager cannot access reports, email gateway, or superadmin; seating plans permitted if granted
+    // Manager cannot access reports, email gateway, or superadmin; tickets & seating plans permitted only if enabled by Super Admin
     if (currentUser.role === 'manager') {
+      const privs = currentUser.privileges;
+      const hasManagerTicketAccess =
+        privs?.canViewTickets === true ||
+        (privs?.canViewTickets !== false &&
+          (!Array.isArray(privs?.allowedViews) || privs.allowedViews.includes('tickets')) &&
+          privs?.canManageTickets !== false);
+
       if (
         ['reports', 'email-channels', 'superadmin', 'superadmin-attendance'].includes(activeView) ||
-        (activeView === 'seating-plans' && !hasSeatingAccess)
+        (activeView === 'seating-plans' && !hasSeatingAccess) ||
+        (['tickets', 'tickets-my', 'tickets-unassigned', 'tickets-critical', 'ticket-detail'].includes(activeView) && !hasManagerTicketAccess)
       ) {
         setActiveView('dashboard');
       }
@@ -1462,6 +1470,8 @@ export default function App() {
               <DashboardView
                 metrics={metrics}
                 tickets={tickets}
+                assets={assets}
+                approvals={approvals}
                 users={availableUsers}
                 currentUser={currentUser}
                 technicianAttendance={technicianAttendance}

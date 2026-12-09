@@ -234,7 +234,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   // -------------------------------------------------------------
   // User Management State (All Admins Manage Users & Registration)
   // -------------------------------------------------------------
-  const [userSegmentTab, setUserSegmentTab] = useState<'all' | 'admins' | 'staff' | 'requesters'>('all');
+  const [userSegmentTab, setUserSegmentTab] = useState<'all' | 'admins' | 'managers' | 'technicians' | 'requesters'>('all');
   const [userSearch, setUserSearch] = useState('');
   const [userRoleFilter, setUserRoleFilter] = useState('all');
   const [showUserModal, setShowUserModal] = useState(false);
@@ -1755,16 +1755,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const openPrivilegeModal = (user: User) => {
     setPrivilegeUser(user);
-    setPrivCanManageTickets(user.privileges?.canManageTickets ?? (user.role !== 'inventory_manager' && user.role !== 'auditor'));
+    setPrivCanManageTickets(user.privileges?.canManageTickets ?? (user.role !== 'inventory_manager' && user.role !== 'auditor' && user.role !== 'manager'));
     setPrivCanDeleteTickets(user.privileges?.canDeleteTickets ?? (user.role === 'superadmin'));
-    setPrivCanManageAssets(user.privileges?.canManageAssets ?? true);
+    setPrivCanManageAssets(user.role === 'manager' ? false : (user.privileges?.canManageAssets ?? true));
     setPrivCanManageKb(user.privileges?.canManageKnowledgeBase ?? (user.role === 'admin' || user.role === 'superadmin'));
     setPrivCanManageApprovals(user.privileges?.canManageApprovals ?? (user.role === 'manager' || user.role === 'admin' || user.role === 'superadmin'));
-    setPrivCanManageSeating(user.privileges?.canManageSeating ?? (user.role === 'admin' || user.role === 'superadmin'));
+    setPrivCanManageSeating(user.role === 'manager' ? false : (user.privileges?.canManageSeating ?? (user.role === 'admin' || user.role === 'superadmin')));
 
     const hasAllowedViews = Array.isArray(user.privileges?.allowedViews);
     setPrivCanViewDashboard(user.privileges?.canViewDashboard ?? (hasAllowedViews ? user.privileges!.allowedViews!.includes('dashboard') : (user.role !== 'inventory_manager')));
-    setPrivCanViewTickets(user.privileges?.canViewTickets ?? (hasAllowedViews ? user.privileges!.allowedViews!.includes('tickets') : (user.role !== 'inventory_manager' && user.role !== 'auditor')));
+    setPrivCanViewTickets(user.privileges?.canViewTickets ?? (hasAllowedViews ? user.privileges!.allowedViews!.includes('tickets') : (user.role !== 'inventory_manager' && user.role !== 'auditor' && user.role !== 'manager')));
     setPrivCanViewAssets(user.privileges?.canViewAssets ?? (hasAllowedViews ? user.privileges!.allowedViews!.includes('assets') : true));
     setPrivCanViewApprovals(user.privileges?.canViewApprovals ?? (hasAllowedViews ? user.privileges!.allowedViews!.includes('approvals') : (user.role === 'manager' || user.role === 'admin' || user.role === 'superadmin')));
     setPrivCanViewReports(user.privileges?.canViewReports ?? (hasAllowedViews ? user.privileges!.allowedViews!.includes('reports') : (user.role === 'superadmin' || user.role === 'admin' || user.role === 'technician')));
@@ -1776,27 +1776,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     if (!privilegeUser) return;
     setPrivSaving(true);
     try {
+      const isMgr = privilegeUser.role === 'manager';
+      const effectiveCanManageAssets = isMgr ? false : privCanManageAssets;
+      const effectiveCanManageSeating = isMgr ? false : privCanManageSeating;
+      const effectiveCanDeleteTickets = isMgr ? false : privCanDeleteTickets;
+      const effectiveCanViewSeating = privCanViewSeating || effectiveCanManageSeating;
+
       const allowedViewsList: string[] = [];
       if (privCanViewDashboard) allowedViewsList.push('dashboard');
       if (privCanViewTickets) allowedViewsList.push('tickets');
       if (privCanViewAssets) allowedViewsList.push('assets');
       if (privCanViewApprovals) allowedViewsList.push('approvals');
-      if (privCanViewReports) allowedViewsList.push('reports');
-      if (privCanViewSeating || privCanManageSeating) allowedViewsList.push('seating-plans');
+      if (privCanViewReports && !isMgr) allowedViewsList.push('reports');
+      if (effectiveCanViewSeating) allowedViewsList.push('seating-plans');
 
       const updated = await api.updateUserPrivileges(privilegeUser.id, {
         canManageTickets: privCanManageTickets,
-        canDeleteTickets: privCanDeleteTickets,
-        canManageAssets: privCanManageAssets,
+        canDeleteTickets: effectiveCanDeleteTickets,
+        canManageAssets: effectiveCanManageAssets,
         canManageKnowledgeBase: privCanManageKb,
         canManageApprovals: privCanManageApprovals,
-        canManageSeating: privCanManageSeating,
+        canManageSeating: effectiveCanManageSeating,
         canViewDashboard: privCanViewDashboard,
         canViewTickets: privCanViewTickets,
         canViewAssets: privCanViewAssets,
         canViewApprovals: privCanViewApprovals,
-        canViewReports: privCanViewReports,
-        canViewSeating: privCanViewSeating || privCanManageSeating,
+        canViewReports: isMgr ? false : privCanViewReports,
+        canViewSeating: effectiveCanViewSeating,
         allowedViews: allowedViewsList,
       });
       if (onUpdateUser) {
@@ -1810,15 +1816,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  // Counts for Segmented Views
+  // Counts for Segmented Views (Team Managers & Technicians separated)
   const adminsCount = availableUsers.filter((u) => u.role === 'admin' || u.role === 'superadmin').length;
-  const staffCount = availableUsers.filter((u) => u.role === 'manager' || u.role === 'technician' || u.role === 'inventory_manager' || u.role === 'auditor').length;
+  const managersCount = availableUsers.filter((u) => u.role === 'manager').length;
+  const techniciansCount = availableUsers.filter(
+    (u) => u.role === 'technician' || u.role === 'inventory_manager' || u.role === 'auditor'
+  ).length;
   const requestersCount = availableUsers.filter((u) => u.role === 'requester').length;
 
   const filteredUsers = availableUsers.filter((u) => {
     // Segment Tab Filter
     if (userSegmentTab === 'admins' && !(u.role === 'admin' || u.role === 'superadmin')) return false;
-    if (userSegmentTab === 'staff' && !(u.role === 'manager' || u.role === 'technician' || u.role === 'inventory_manager' || u.role === 'auditor')) return false;
+    if (userSegmentTab === 'managers' && u.role !== 'manager') return false;
+    if (
+      userSegmentTab === 'technicians' &&
+      !(u.role === 'technician' || u.role === 'inventory_manager' || u.role === 'auditor')
+    ) {
+      return false;
+    }
     if (userSegmentTab === 'requesters' && u.role !== 'requester') return false;
 
     // Direct Role Filter
@@ -2531,12 +2546,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
 
-          {/* Segmented User Role Category Deck: Admins, Staff/Managers, Requesters */}
-          <div className="flex items-center gap-1.5 p-1 bg-slate-200/60 dark:bg-slate-900/60 rounded-xl border border-slate-300/80 dark:border-white/5 w-fit overflow-x-auto custom-scrollbar">
+          {/* Segmented User Role Category Deck: Admins, Team Managers, Technicians, Requesters */}
+          <div className="flex items-center gap-1.5 p-1 bg-slate-200/60 dark:bg-slate-900/60 rounded-xl border border-slate-300/80 dark:border-white/5 w-fit max-w-full overflow-x-auto custom-scrollbar">
             {[
               { id: 'all', label: 'All Accounts', count: availableUsers.length, icon: Users },
               { id: 'admins', label: 'Admins & Super Admins', count: adminsCount, icon: ShieldCheck },
-              { id: 'staff', label: 'Ticket Managers & Technicians', count: staffCount, icon: KeyRound },
+              { id: 'managers', label: 'Team Managers', count: managersCount, icon: Shield },
+              { id: 'technicians', label: 'Technicians', count: techniciansCount, icon: KeyRound },
               { id: 'requesters', label: 'End Users & Requesters', count: requestersCount, icon: UserIcon },
             ].map((tab) => {
               const Icon = tab.icon;
@@ -2870,20 +2886,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                               <Lock className="w-3.5 h-3.5" />
                             </button>
                           )}
-                          <button
-                            type="button"
-                            onClick={() => handleEditUser(user)}
-                            className="p-1.5 text-slate-500 hover:text-cyan-600 dark:text-slate-400 dark:hover:text-cyan-300 rounded-lg hover:bg-slate-100 dark:hover:bg-white/5 transition-colors cursor-pointer"
-                            title="Edit user details"
-                          >
-                            <Edit2 className="w-3.5 h-3.5" />
-                          </button>
+                          {user.role === 'manager' && currentUser.role !== 'superadmin' ? (
+                            <span
+                              className="p-1.5 text-indigo-500 dark:text-indigo-400 rounded-lg inline-flex items-center cursor-not-allowed opacity-75"
+                              title="Only Super Admin can create, edit, or delete Team Managers"
+                            >
+                              <Lock className="w-3.5 h-3.5" />
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleEditUser(user)}
+                              className="p-1.5 text-slate-500 hover:text-cyan-600 dark:text-slate-400 dark:hover:text-cyan-300 rounded-lg hover:bg-slate-100 dark:hover:bg-white/5 transition-colors cursor-pointer"
+                              title="Edit user details"
+                            >
+                              <Edit2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                           {user.role === 'superadmin' ? (
                             <span
                               className="p-1.5 text-amber-600 dark:text-amber-400 rounded-lg inline-flex items-center cursor-not-allowed opacity-80"
                               title="Super Admin account is permanently protected and cannot be deleted by anyone"
                             >
                               <Shield className="w-3.5 h-3.5" />
+                            </span>
+                          ) : user.role === 'manager' && currentUser.role !== 'superadmin' ? (
+                            <span
+                              className="p-1.5 text-slate-400 dark:text-slate-600 rounded-lg inline-flex items-center cursor-not-allowed opacity-70"
+                              title="Only Super Admin can delete Team Manager accounts"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
                             </span>
                           ) : (
                             <button
@@ -5863,16 +5895,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1">Role</label>
                   <select
                     value={userFormRole}
-                    onChange={(e) => setUserFormRole(e.target.value as any)}
+                    onChange={(e) => {
+                      const nextRole = e.target.value as UserRole;
+                      setUserFormRole(nextRole);
+                      if (!editingUserId && nextRole === 'manager') {
+                        setUserFormCanManageTickets(false);
+                        setUserFormCanDeleteTickets(false);
+                        setUserFormCanManageAssets(false);
+                        setUserFormCanManageKb(false);
+                        setUserFormCanManageApprovals(true);
+                        setUserFormCanManageSeating(false);
+                        setUserFormCanViewDashboard(true);
+                        setUserFormCanViewTickets(false);
+                        setUserFormCanViewAssets(true);
+                        setUserFormCanViewApprovals(true);
+                        setUserFormCanViewReports(false);
+                        setUserFormCanViewSeating(false);
+                      }
+                    }}
                     className="w-full px-3 py-1.5 text-xs neu-select bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-xl text-slate-900 dark:text-slate-100 font-semibold"
                   >
                     <option value="requester">User / Requester</option>
                     <option value="technician">Technician / Agent</option>
-                    <option value="manager">Team Manager</option>
+                    {(currentUser.role === 'superadmin' || userFormRole === 'manager') && (
+                      <option value="manager">Team Manager (Super Admin Managed)</option>
+                    )}
                     <option value="inventory_manager">Inventory Manager</option>
                     <option value="auditor">Compliance Auditor</option>
                     <option value="admin">Administrator</option>
-                    <option value="superadmin">Super Admin</option>
+                    {(currentUser.role === 'superadmin' || userFormRole === 'superadmin') && (
+                      <option value="superadmin">Super Admin</option>
+                    )}
                   </select>
                 </div>
 
@@ -5889,50 +5942,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               </div>
 
-              {userFormRole === 'requester' && (
-                <div>
-                  <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1 flex items-center justify-between">
-                    <span>Requester Group &amp; Assigned Manager for Approval</span>
-                    <span className="text-[10px] text-cyan-600 dark:text-cyan-400 font-mono font-bold">Manager Routing</span>
-                  </label>
-                  <select
-                    value={userFormGroupId}
-                    onChange={(e) => {
-                      const gid = e.target.value;
-                      setUserFormGroupId(gid);
-                      const team = dbTeams.find((t) => t.id === gid);
-                      if (team) {
-                        setUserFormGroupName(team.name);
-                        setUserFormManagerId(team.managerId || '');
-                      } else {
-                        setUserFormGroupName('');
-                        setUserFormManagerId('');
-                      }
-                    }}
-                    className="w-full px-3 py-1.5 text-xs neu-select bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-xl text-slate-900 dark:text-slate-100 font-semibold"
-                  >
-                    <option value="">No Group Assigned (Unassigned)</option>
-                    {dbTeams.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name} {t.managerName ? `(Manager: ${t.managerName})` : ''}
-                      </option>
-                    ))}
-                  </select>
-                  {userFormManagerId ? (
-                    <span className="text-[10px] text-emerald-600 dark:text-emerald-400 mt-1 block font-medium">
-                      ✓ Tickets and approvals from this requester route to Team Manager: <strong>{dbTeams.find((t) => t.id === userFormGroupId)?.managerName || 'Assigned Manager'}</strong>
-                    </span>
-                  ) : (
-                    <span className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 block font-medium">
-                      Assign this requester to a group so their respective Team Manager can view and approve their requests.
-                    </span>
-                  )}
-                </div>
-              )}
-
               {userFormRole === 'manager' && (
-                <div>
-                  <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1">
+                <div className="p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/50 space-y-2">
+                  <label className="block text-xs font-bold text-slate-800 dark:text-slate-200">
                     Managed Team / Requester Group
                   </label>
                   <select
@@ -5947,7 +5959,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         setUserFormGroupName('');
                       }
                     }}
-                    className="w-full px-3 py-1.5 text-xs neu-select bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-xl text-slate-900 dark:text-slate-100 font-semibold"
+                    className="w-full px-3 py-1.5 text-xs neu-select bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-xl text-slate-900 dark:text-slate-100 font-semibold"
                   >
                     <option value="">Select team to manage...</option>
                     {dbTeams.map((t) => (
@@ -5956,14 +5968,64 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </option>
                     ))}
                   </select>
-                  <span className="text-[10px] text-indigo-600 dark:text-indigo-400 mt-0.5 block font-medium">
-                    This manager will only be permitted to view and close tickets and inventory belonging to this group/team.
+                  <span className="text-[10px] text-indigo-700 dark:text-indigo-300 block font-medium">
+                    Team Manager receives approvals (Portal &amp; Email) for assigned team members, views team IT inventory read-only, views team tickets only if enabled, and views Seating &amp; Floor Plans read-only if enabled. Tech Attendance &amp; OT is off by default.
                   </span>
                 </div>
               )}
 
-              {userFormRole === 'requester' && (
+              {userFormRole !== 'manager' && userFormRole !== 'superadmin' && (
                 <div className="space-y-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-white/10">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1 flex items-center justify-between">
+                      <span>Respective Team Manager {userFormRole === 'requester' ? '*' : ''}</span>
+                      <span className="text-[10px] text-cyan-600 dark:text-cyan-400 font-mono font-bold">Approval Routing</span>
+                    </label>
+                    <select
+                      required={userFormRole === 'requester'}
+                      value={userFormManagerId}
+                      onChange={(e) => {
+                        const mid = e.target.value;
+                        setUserFormManagerId(mid);
+                        const managedTeam = dbTeams.find((t) => t.managerId === mid);
+                        if (managedTeam) {
+                          setUserFormGroupId(managedTeam.id);
+                          setUserFormGroupName(managedTeam.name);
+                        }
+                      }}
+                      className="w-full px-3 py-1.5 text-xs neu-select bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-xl text-slate-900 dark:text-slate-100 font-semibold"
+                    >
+                      <option value="">-- Select Respective Team Manager --</option>
+                      <option value="NA">NA (No Reporting Manager)</option>
+                      {availableUsers
+                        .filter((u) => u.role === 'manager' && u.status !== 'suspended')
+                        .map((u) => (
+                          <option key={u.id} value={u.id}>
+                            {u.name} {u.employeeCode ? `[${u.employeeCode}]` : ''} — Team Manager ({u.team || u.email})
+                          </option>
+                        ))}
+                      {availableUsers
+                        .filter((u) => (u.role === 'admin' || u.role === 'superadmin') && u.status !== 'suspended')
+                        .map((u) => (
+                          <option key={u.id} value={u.id}>
+                            {u.name} ({u.role.toUpperCase()})
+                          </option>
+                        ))}
+                    </select>
+                    {userFormManagerId && userFormManagerId !== 'NA' ? (
+                      <span className="text-[10px] text-emerald-600 dark:text-emerald-400 mt-1 block font-medium">
+                        ✓ Approvals from this user will route directly (Portal &amp; Email) to:{' '}
+                        <strong>
+                          {availableUsers.find((u) => u.id === userFormManagerId)?.name || 'Selected Team Manager'}
+                        </strong>
+                      </span>
+                    ) : (
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 block font-medium">
+                        Select this user&apos;s respective Team Manager so service requests and approvals route directly to them.
+                      </span>
+                    )}
+                  </div>
+
                   <div>
                     <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1">
                       Assigned Requester Group / Team
@@ -5976,7 +6038,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         const team = dbTeams.find((t) => t.id === gid);
                         if (team) {
                           setUserFormGroupName(team.name);
-                          if (team.managerId) {
+                          if (team.managerId && !userFormManagerId) {
                             setUserFormManagerId(team.managerId);
                           }
                         } else {
@@ -5985,36 +6047,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       }}
                       className="w-full px-3 py-1.5 text-xs neu-select bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-xl text-slate-900 dark:text-slate-100 font-semibold"
                     >
-                      <option value="">Select requester group...</option>
+                      <option value="">Select requester group (optional)...</option>
                       {dbTeams.map((t) => (
                         <option key={t.id} value={t.id}>
-                          {t.name}
+                          {t.name} {t.managerName ? `(Manager: ${t.managerName})` : ''}
                         </option>
                       ))}
                     </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1">
-                      Assigned Manager or Admin *
-                    </label>
-                    <select
-                      value={userFormManagerId}
-                      onChange={(e) => setUserFormManagerId(e.target.value)}
-                      className="w-full px-3 py-1.5 text-xs neu-select bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-xl text-slate-900 dark:text-slate-100 font-semibold"
-                    >
-                      <option value="">Select assigned manager/admin...</option>
-                      {availableUsers
-                        .filter((u) => u.role === 'manager' || u.role === 'admin' || u.role === 'superadmin')
-                        .map((u) => (
-                          <option key={u.id} value={u.id}>
-                            {u.name} ({u.role.toUpperCase()})
-                          </option>
-                        ))}
-                    </select>
-                    <span className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 block font-medium">
-                      Hierarchy: Each requester must have one assigned Manager or Admin for approvals and oversight.
-                    </span>
                   </div>
                 </div>
               )}
@@ -6432,20 +6471,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </label>
 
                 {/* Flag 3: Manage Assets */}
-                <label className="flex items-start justify-between gap-3 p-2.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-white/5 cursor-pointer hover:border-cyan-500/40 transition-colors">
+                <label className={`flex items-start justify-between gap-3 p-2.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-white/5 transition-colors ${privilegeUser.role === 'manager' ? 'opacity-65 cursor-not-allowed' : 'cursor-pointer hover:border-cyan-500/40'}`}>
                   <div>
                     <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                       <span>Manage Hardware Assets &amp; Inventory</span>
+                      {privilegeUser.role === 'manager' && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-bold">
+                          Team View-Only
+                        </span>
+                      )}
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Full access to register new CMDB hardware, edit serials/IPs, export Excel, and scrap defective assets.
+                      {privilegeUser.role === 'manager'
+                        ? 'Team Managers have View-Only access to IT hardware assets belonging to their team.'
+                        : 'Full access to register new CMDB hardware, edit serials/IPs, export Excel, and scrap defective assets.'}
                     </div>
                   </div>
                   <input
                     type="checkbox"
-                    checked={privCanManageAssets}
+                    disabled={privilegeUser.role === 'manager'}
+                    checked={privilegeUser.role === 'manager' ? false : privCanManageAssets}
                     onChange={(e) => setPrivCanManageAssets(e.target.checked)}
-                    className="w-4 h-4 rounded text-cyan-600 focus:ring-cyan-500 cursor-pointer mt-0.5"
+                    className="w-4 h-4 rounded text-cyan-600 focus:ring-cyan-500 cursor-pointer mt-0.5 disabled:cursor-not-allowed"
                   />
                 </label>
 
@@ -6486,23 +6533,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </label>
 
                 {/* Flag 6: Manage Seating & Floor Plans */}
-                <label className="flex items-start justify-between gap-3 p-2.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-white/5 cursor-pointer hover:border-cyan-500/40 transition-colors">
+                <label className={`flex items-start justify-between gap-3 p-2.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-white/5 transition-colors ${privilegeUser.role === 'manager' ? 'opacity-70 cursor-not-allowed' : 'cursor-pointer hover:border-cyan-500/40'}`}>
                   <div>
                     <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                       <span>Manage Seating &amp; Floor Plans</span>
+                      {privilegeUser.role === 'manager' && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 font-bold">
+                          View-Only for Manager
+                        </span>
+                      )}
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Design multi-building floor schematics, assign employees to desks/cabins/server rooms/reception, and sync asset locations.
+                      {privilegeUser.role === 'manager'
+                        ? 'Toggle "Seating & Floor Plans" below to grant View-Only floor plan access to this Team Manager.'
+                        : 'Design multi-building floor schematics, assign employees to desks/cabins/server rooms/reception, and sync asset locations.'}
                     </div>
                   </div>
                   <input
                     type="checkbox"
-                    checked={privCanManageSeating}
+                    disabled={privilegeUser.role === 'manager'}
+                    checked={privilegeUser.role === 'manager' ? false : privCanManageSeating}
                     onChange={(e) => {
                       setPrivCanManageSeating(e.target.checked);
                       if (e.target.checked) setPrivCanViewSeating(true);
                     }}
-                    className="w-4 h-4 rounded text-cyan-600 focus:ring-cyan-500 cursor-pointer mt-0.5"
+                    className="w-4 h-4 rounded text-cyan-600 focus:ring-cyan-500 cursor-pointer mt-0.5 disabled:cursor-not-allowed"
                   />
                 </label>
 

@@ -2851,8 +2851,8 @@ export const PortalView: React.FC<PortalViewProps> = ({
 
             <div>
               <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1 flex items-center justify-between">
-                <span>Select Manager *</span>
-                <span className="text-[10px] text-cyan-600 dark:text-cyan-400 font-mono font-bold">Mandatory (NA or Reporting Manager)</span>
+                <span>Select Respective Team Manager *</span>
+                <span className="text-[10px] text-cyan-600 dark:text-cyan-400 font-mono font-bold">Approval Routing (Team Manager or NA)</span>
               </label>
               <select
                 required
@@ -2860,16 +2860,16 @@ export const PortalView: React.FC<PortalViewProps> = ({
                 onChange={(e) => setRegManagerId(e.target.value)}
                 className="w-full px-3 py-2 text-xs neu-input rounded-xl text-slate-900 dark:text-slate-100 font-bold focus:outline-none"
               >
-                <option value="">-- Select Manager --</option>
-                <option value="NA">NA (No Reporting Manager)</option>
+                <option value="">-- Select Respective Team Manager --</option>
+                <option value="NA">NA (No Team Manager)</option>
                 {managerOptions.map((mgr) => (
                   <option key={mgr.id} value={mgr.id}>
-                    {mgr.name} {mgr.employeeCode ? `[${mgr.employeeCode}]` : ''} ({mgr.title || 'Manager'} · {mgr.email})
+                    {mgr.name} {mgr.employeeCode ? `[${mgr.employeeCode}]` : ''} ({mgr.title || 'Team Manager'} · {mgr.email})
                   </option>
                 ))}
               </select>
               <span className="text-[10px] text-slate-500 dark:text-slate-400 mt-1 block">
-                Service Catalog requests you submit will automatically send an interactive approval email (Approve / Reject) to your selected manager.
+                Your approvals will automatically route to your selected Team Manager in both the Ticket Portal and interactive approval emails.
               </span>
             </div>
 

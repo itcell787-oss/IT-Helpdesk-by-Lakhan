@@ -7,7 +7,7 @@ import {
   BreakInterval,
 } from '../src/types';
 
-export const DEFAULT_ATTENDANCE_ROLES = ['superadmin', 'admin', 'manager', 'technician'] as const;
+export const DEFAULT_ATTENDANCE_ROLES = ['superadmin', 'admin', 'technician'] as const;
 
 export function isUserAttendanceEligible(
   user?: Pick<User, 'role' | 'attendanceEnabled'> | null

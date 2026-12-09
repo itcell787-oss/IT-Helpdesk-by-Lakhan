@@ -26,8 +26,12 @@ import {
   Settings as SettingsIcon,
   CheckCircle,
   Megaphone,
+  Ticket as TicketIcon,
+  ShieldAlert,
+  LayoutGrid,
+  Eye,
 } from 'lucide-react';
-import { Ticket, AuditLog, User, DefaultEmailGatewayConfig, PortalAnnouncement, AnnouncementSeverity } from '../types';
+import { Ticket, AuditLog, User, Asset, ApprovalRequest, DefaultEmailGatewayConfig, PortalAnnouncement, AnnouncementSeverity } from '../types';
 import { api } from '../services/api';
 import { TechnicianShiftCard, LiveAttendanceState } from './TechnicianShiftTimer';
 import { AnnouncementsManager } from './AnnouncementsManager';
@@ -48,6 +52,8 @@ interface DashboardViewProps {
     byCategory: Record<string, number>;
   };
   tickets: Ticket[];
+  assets?: Asset[];
+  approvals?: ApprovalRequest[];
   auditLogs: AuditLog[];
   users?: User[];
   currentUser?: User | null;
@@ -81,6 +87,8 @@ interface DashboardViewProps {
 export const DashboardView: React.FC<DashboardViewProps> = ({
   metrics: initialMetrics,
   tickets,
+  assets = [],
+  approvals = [],
   auditLogs,
   users = [],
   currentUser,
@@ -552,6 +560,197 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     link.click();
     document.body.removeChild(link);
   };
+
+  // Dedicated Operations Dashboard for Team Managers:
+  // Shows ONLY tiles for Team Tickets (if enabled by Super Admin), Team Inventory (view-only),
+  // Approval Queue (Portal & Email), and Seating & Floor Plan (view-only if enabled by Super Admin).
+  if (currentUser?.role === 'manager') {
+    const privs = currentUser.privileges;
+    const canViewTeamTickets =
+      privs?.canViewTickets === true ||
+      (privs?.canViewTickets !== false &&
+        (!Array.isArray(privs?.allowedViews) || privs.allowedViews.includes('tickets')) &&
+        privs?.canManageTickets !== false);
+    const canViewSeating =
+      privs?.canViewSeating === true ||
+      privs?.canManageSeating === true ||
+      (Array.isArray(privs?.allowedViews) && privs.allowedViews.includes('seating-plans'));
+
+    const openTeamTicketsCount = tickets.filter((t) => t.status !== 'resolved' && t.status !== 'closed').length;
+    const pendingApprovalsCount = approvals.filter((a) => a.status === 'pending').length;
+
+    return (
+      <div className="space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-200/80 dark:border-white/10">
+          <div>
+            <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white flex items-center gap-2">
+              <span>Team Manager Operations Dashboard</span>
+              <span className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded-full bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/60">
+                Team Scope
+              </span>
+            </h1>
+            <p className="text-xs text-slate-600 dark:text-slate-300 font-medium mt-0.5">
+              Welcome, {currentUser.name}. Manage your team&apos;s approvals via portal or email, and review team resources.
+            </p>
+          </div>
+        </div>
+
+        {/* Show Attendance Timer ONLY if Super Admin explicitly opted this Team Manager into Tech Attendance & OT */}
+        {technicianAttendance?.isEligible && (
+          <TechnicianShiftCard attendance={technicianAttendance} user={currentUser} />
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+          {/* 1. Team Tickets (only when Ticket View is enabled by Super Admin) */}
+          {canViewTeamTickets && (
+            <button
+              type="button"
+              onClick={() => onNavigate('tickets')}
+              className="group text-left neu-card p-6 rounded-2xl border border-slate-200/90 dark:border-white/10 hover:border-cyan-500/50 transition-all cursor-pointer flex flex-col justify-between gap-5"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="w-12 h-12 rounded-2xl bg-cyan-500/10 border border-cyan-500/20 text-cyan-600 dark:text-cyan-400 flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
+                  <TicketIcon className="w-6 h-6" />
+                </div>
+                <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-cyan-50 dark:bg-cyan-950/50 text-cyan-700 dark:text-cyan-300 border border-cyan-200/80 dark:border-cyan-800/60">
+                  Team Scoped
+                </span>
+              </div>
+              <div>
+                <h2 className="text-base font-extrabold text-slate-900 dark:text-white group-hover:text-cyan-600 dark:group-hover:text-cyan-400 transition-colors">
+                  Team Tickets
+                </h2>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
+                  Monitor and track support requests submitted by members of your assigned team.
+                </p>
+              </div>
+              <div className="flex items-center justify-between pt-3 border-t border-slate-200/70 dark:border-white/10">
+                <div className="flex items-baseline gap-3">
+                  <span className="text-2xl font-black font-mono text-slate-900 dark:text-white">
+                    {openTeamTicketsCount}
+                  </span>
+                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    Open · {tickets.length} Total
+                  </span>
+                </div>
+                <span className="inline-flex items-center gap-1 text-xs font-bold text-cyan-600 dark:text-cyan-400 group-hover:translate-x-0.5 transition-transform">
+                  Open Queue <ChevronRight className="w-4 h-4" />
+                </span>
+              </div>
+            </button>
+          )}
+
+          {/* 2. Team Inventory (View Only, scoped to team members) */}
+          <button
+            type="button"
+            onClick={() => onNavigate('assets')}
+            className="group text-left neu-card p-6 rounded-2xl border border-slate-200/90 dark:border-white/10 hover:border-emerald-500/50 transition-all cursor-pointer flex flex-col justify-between gap-5"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="w-12 h-12 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
+                <Server className="w-6 h-6" />
+              </div>
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-800/60">
+                <Eye className="w-3 h-3" /> View Only
+              </span>
+            </div>
+            <div>
+              <h2 className="text-base font-extrabold text-slate-900 dark:text-white group-hover:text-emerald-600 dark:group-hover:text-emerald-400 transition-colors">
+                Team Inventory
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
+                Inspect IT hardware assets and desk assignments belonging strictly to your team members.
+              </p>
+            </div>
+            <div className="flex items-center justify-between pt-3 border-t border-slate-200/70 dark:border-white/10">
+              <div className="flex items-baseline gap-2.5">
+                <span className="text-2xl font-black font-mono text-slate-900 dark:text-white">
+                  {assets.length}
+                </span>
+                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  Team Hardware Assets
+                </span>
+              </div>
+              <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-600 dark:text-emerald-400 group-hover:translate-x-0.5 transition-transform">
+                View Assets <ChevronRight className="w-4 h-4" />
+              </span>
+            </div>
+          </button>
+
+          {/* 3. Approval Queue (Portal & Email) */}
+          <button
+            type="button"
+            onClick={() => onNavigate('approvals')}
+            className="group text-left neu-card p-6 rounded-2xl border border-slate-200/90 dark:border-white/10 hover:border-indigo-500/50 transition-all cursor-pointer flex flex-col justify-between gap-5"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="w-12 h-12 rounded-2xl bg-indigo-500/10 border border-indigo-500/20 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
+                <ShieldAlert className="w-6 h-6" />
+              </div>
+              <span className="px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800/60">
+                Portal &amp; Email
+              </span>
+            </div>
+            <div>
+              <h2 className="text-base font-extrabold text-slate-900 dark:text-white group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors">
+                Approval Queue
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
+                Approve or reject service catalog and equipment requisitions routed from your team via portal or email.
+              </p>
+            </div>
+            <div className="flex items-center justify-between pt-3 border-t border-slate-200/70 dark:border-white/10">
+              <div className="flex items-baseline gap-3">
+                <span className="text-2xl font-black font-mono text-indigo-600 dark:text-indigo-400">
+                  {pendingApprovalsCount}
+                </span>
+                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  Pending · {approvals.length} Total
+                </span>
+              </div>
+              <span className="inline-flex items-center gap-1 text-xs font-bold text-indigo-600 dark:text-indigo-400 group-hover:translate-x-0.5 transition-transform">
+                Manage Approvals <ChevronRight className="w-4 h-4" />
+              </span>
+            </div>
+          </button>
+
+          {/* 4. Seating & Floor Plan (View Only, only if access is provided by Super Admin) */}
+          {canViewSeating && (
+            <button
+              type="button"
+              onClick={() => onNavigate('seating-plans')}
+              className="group text-left neu-card p-6 rounded-2xl border border-slate-200/90 dark:border-white/10 hover:border-amber-500/50 transition-all cursor-pointer flex flex-col justify-between gap-5"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="w-12 h-12 rounded-2xl bg-amber-500/10 border border-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
+                  <LayoutGrid className="w-6 h-6" />
+                </div>
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200/80 dark:border-amber-800/60">
+                  <Eye className="w-3 h-3" /> View Only
+                </span>
+              </div>
+              <div>
+                <h2 className="text-base font-extrabold text-slate-900 dark:text-white group-hover:text-amber-600 dark:group-hover:text-amber-400 transition-colors">
+                  Seating &amp; Floor Plan
+                </h2>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
+                  Inspect building floor layouts, desk seat mappings, and employee hardware placements.
+                </p>
+              </div>
+              <div className="flex items-center justify-between pt-3 border-t border-slate-200/70 dark:border-white/10">
+                <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                  Enabled by Super Admin
+                </span>
+                <span className="inline-flex items-center gap-1 text-xs font-bold text-amber-600 dark:text-amber-400 group-hover:translate-x-0.5 transition-transform">
+                  View Floor Plans <ChevronRight className="w-4 h-4" />
+                </span>
+              </div>
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">

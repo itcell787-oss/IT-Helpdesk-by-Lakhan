@@ -786,18 +786,69 @@ apiRouter.get('/users', (req: Request, res: Response) => {
 
 apiRouter.post('/users', (req: Request, res: Response) => {
   const users = db.get('users');
-  const currentUserId = db.get('currentUserId');
-  const actor = users.find(u => u.id === currentUserId) || users[0];
+  const actor = getOptionalActor(req) || getActor(req);
 
-  const targetRole = req.body.role || 'requester';
+  if (!actor || (actor.role !== 'superadmin' && actor.role !== 'admin')) {
+    return res.status(403).json({ error: 'Only Administrators and Super Administrators can create user accounts.' });
+  }
+
+  const targetRole: User['role'] = req.body.role || 'requester';
+
+  // Team Manager creation (and Super Admin creation) is strictly managed by Super Admin
+  if ((targetRole === 'manager' || targetRole === 'superadmin') && actor.role !== 'superadmin') {
+    return res.status(403).json({
+      error: 'Only Super Administrators can create Team Manager accounts.',
+    });
+  }
+
   const teams = db.get('teams') || [];
-  const assignedTeam = teams.find(t => t.id === req.body.groupId) || teams[0];
-  const assignedManager = users.find(u => 
-    u.id === req.body.managerId || 
-    (assignedTeam?.managerId && u.id === assignedTeam.managerId) || 
-    u.role === 'manager' || 
-    u.role === 'admin'
-  );
+  const rawManagerId = typeof req.body.managerId === 'string' ? req.body.managerId.trim() : '';
+  const explicitManager = rawManagerId && rawManagerId.toUpperCase() !== 'NA'
+    ? users.find((u) => u.id === rawManagerId)
+    : undefined;
+
+  const assignedTeam =
+    teams.find((t) => t.id === req.body.groupId) ||
+    (explicitManager ? teams.find((t) => t.managerId === explicitManager.id) : undefined) ||
+    teams[0];
+
+  const assignedManager =
+    explicitManager ||
+    (rawManagerId.toUpperCase() === 'NA'
+      ? undefined
+      : users.find(
+          (u) =>
+            (assignedTeam?.managerId && u.id === assignedTeam.managerId) ||
+            u.role === 'manager' ||
+            u.role === 'admin'
+        ));
+
+  const incomingPrivs = req.body.privileges && typeof req.body.privileges === 'object' ? req.body.privileges : undefined;
+  const defaultManagerPrivs: User['privileges'] = {
+    canManageTickets: false,
+    canDeleteTickets: false,
+    canManageAssets: false,
+    canManageKnowledgeBase: false,
+    canManageApprovals: true,
+    canManageSeating: false,
+    canViewDashboard: true,
+    canViewTickets: false,
+    canViewAssets: true,
+    canViewApprovals: true,
+    canViewReports: false,
+    canViewSeating: false,
+    allowedViews: ['dashboard', 'assets', 'approvals'],
+  };
+
+  let resolvedPrivileges: User['privileges'] | undefined = incomingPrivs;
+  if (targetRole === 'manager') {
+    const merged = { ...defaultManagerPrivs, ...(incomingPrivs || {}) };
+    // Team Managers always have view-only assets and view-only seating (if enabled by Super Admin)
+    merged.canManageAssets = false;
+    merged.canManageSeating = false;
+    merged.canDeleteTickets = false;
+    resolvedPrivileges = merged;
+  }
 
   const newUser: User = {
     id: `usr-${Date.now()}`,
@@ -812,13 +863,17 @@ apiRouter.post('/users', (req: Request, res: Response) => {
     team: req.body.team || assignedTeam?.name || 'General Operations',
     groupId: req.body.groupId || (targetRole === 'requester' ? (assignedTeam?.id || 'grp-operations') : undefined),
     groupName: req.body.groupName || (targetRole === 'requester' ? (assignedTeam?.name || 'Operations & Support Team') : undefined),
-    managerId: req.body.managerId || (targetRole === 'requester' ? (assignedManager?.id || 'usr-team-manager') : undefined),
+    managerId:
+      rawManagerId.toUpperCase() === 'NA'
+        ? 'NA'
+        : rawManagerId || (targetRole === 'requester' ? (assignedManager?.id || 'usr-team-manager') : undefined),
     locationId: req.body.locationId,
     phone: req.body.phone,
     status: 'active',
+    ...(resolvedPrivileges ? { privileges: resolvedPrivileges } : {}),
     assignedWorkHoursPerDay: req.body.assignedWorkHoursPerDay
       ? Number(req.body.assignedWorkHoursPerDay)
-      : (['technician', 'manager', 'admin', 'superadmin'].includes(targetRole) || req.body.attendanceEnabled === true ? 8 : undefined),
+      : (['technician', 'admin', 'superadmin'].includes(targetRole) || req.body.attendanceEnabled === true ? 8 : undefined),
     assignedShiftLabel: req.body.assignedShiftLabel,
     ...(typeof req.body.attendanceEnabled === 'boolean' ? { attendanceEnabled: req.body.attendanceEnabled } : {}),
     createdAt: new Date().toISOString(),
@@ -1057,6 +1112,14 @@ apiRouter.patch('/users/:id', async (req: Request, res: Response) => {
     return res.status(403).json({ error: 'Permission denied to edit this profile.' });
   }
 
+  // Team Manager accounts (and promoting/demoting to Team Manager) are managed strictly by Super Admin
+  const touchesManagerRole = oldUser.role === 'manager' || updates.role === 'manager';
+  if (touchesManagerRole && !isSelf && actor.role !== 'superadmin') {
+    return res.status(403).json({
+      error: 'Only Super Administrators can edit or manage Team Manager accounts.',
+    });
+  }
+
   // Profile avatar option is restricted strictly to Admins and Super Admins
   if (updates.avatar !== undefined) {
     const incomingAvatar = typeof updates.avatar === 'string' ? updates.avatar.trim() : '';
@@ -1231,6 +1294,11 @@ apiRouter.delete('/users/:id', (req: Request, res: Response) => {
   // Super Admin accounts cannot be deleted by anyone (neither admin nor superadmin)
   if (userToDelete.role === 'superadmin') {
     return res.status(403).json({ error: 'Super Admin accounts are permanently protected system identities and cannot be deleted by anyone.' });
+  }
+
+  // Team Manager accounts can only be deleted by Super Admin
+  if (userToDelete.role === 'manager' && actor.role !== 'superadmin') {
+    return res.status(403).json({ error: 'Only Super Administrators can delete Team Manager accounts.' });
   }
 
   if (actor.id === id) {
@@ -1939,7 +2007,19 @@ apiRouter.get('/tickets', (req: Request, res: Response) => {
       (t.requesterEmail && t.requesterEmail.toLowerCase() === currentUser.email.toLowerCase())
     );
   } else if (currentUser && currentUser.role === 'manager') {
-    // Team Manager can ONLY see tickets of requesters in their assigned group
+    // Team Manager can only view their team's tickets if Ticket View is enabled by Super Admin
+    const privs = currentUser.privileges;
+    const managerTicketsEnabled =
+      privs?.canViewTickets === true ||
+      (privs?.canViewTickets !== false &&
+        (!Array.isArray(privs?.allowedViews) || privs.allowedViews.includes('tickets')) &&
+        privs?.canManageTickets !== false);
+
+    if (!managerTicketsEnabled) {
+      return res.json([]);
+    }
+
+    // Team Manager can ONLY see tickets of requesters in their assigned team/group
     const teams = db.get('teams') || [];
     const myManagedTeams = teams.filter(tm => tm.managerId === currentUser.id || tm.managerEmail?.toLowerCase() === currentUser.email.toLowerCase());
     const myManagedTeamIds = new Set(myManagedTeams.map(tm => tm.id));
@@ -2101,8 +2181,19 @@ apiRouter.get('/tickets/:id', (req: Request, res: Response) => {
 
   const allUsers: User[] = db.get('users') || [];
 
-  // RBAC: Managers can only view tickets belonging to their group
+  // RBAC: Managers can only view tickets belonging to their team when Ticket View is enabled by Super Admin
   if (currentUser && currentUser.role === 'manager') {
+    const privs = currentUser.privileges;
+    const managerTicketsEnabled =
+      privs?.canViewTickets === true ||
+      (privs?.canViewTickets !== false &&
+        (!Array.isArray(privs?.allowedViews) || privs.allowedViews.includes('tickets')) &&
+        privs?.canManageTickets !== false);
+
+    if (!managerTicketsEnabled) {
+      return res.status(403).json({ error: 'Access denied: Ticket view is not enabled for your Team Manager account.' });
+    }
+
     const teams = db.get('teams') || [];
     const myManagedTeams = teams.filter((tm: any) => tm.managerId === currentUser.id || tm.managerEmail?.toLowerCase() === currentUser.email.toLowerCase());
     const myManagedTeamIds = new Set(myManagedTeams.map((tm: any) => tm.id));
@@ -3344,8 +3435,8 @@ apiRouter.post('/assets/bulk-delete', (req: Request, res: Response) => {
 
   const actor = getActor(req);
 
-  if (actor.role === 'requester') {
-    return res.status(403).json({ error: 'Access denied: Requesters cannot delete assets.' });
+  if (actor.role === 'requester' || actor.role === 'manager') {
+    return res.status(403).json({ error: 'Access denied: Team managers and requesters cannot delete assets.' });
   }
 
   const assets = db.get('assets') || [];
@@ -3963,13 +4054,31 @@ apiRouter.get('/approvals', (req: Request, res: Response) => {
     return res.json(approvals.filter(a => a.requesterId === actor.id));
   }
   if (actor && actor.role === 'manager') {
+    const users = db.get('users') || [];
+    const teams = db.get('teams') || [];
+    const myManagedTeams = teams.filter(
+      (tm) => tm.managerId === actor.id || tm.managerEmail?.toLowerCase() === actor.email.toLowerCase()
+    );
+    const myManagedTeamIds = new Set(myManagedTeams.map((tm) => tm.id));
+    const teamUserIds = new Set(
+      users
+        .filter(
+          (u) =>
+            u.managerId === actor.id ||
+            (u.groupId && myManagedTeamIds.has(u.groupId)) ||
+            (u.team && myManagedTeams.some((tm) => tm.name.toLowerCase() === u.team?.toLowerCase())) ||
+            u.id === actor.id
+        )
+        .map((u) => u.id)
+    );
     return res.json(
       approvals.filter(
         (a) =>
           !a.approverId ||
           a.approverId === actor.id ||
           (a.approverEmail && actor.email && a.approverEmail.toLowerCase() === actor.email.toLowerCase()) ||
-          a.requesterId === actor.id
+          a.requesterId === actor.id ||
+          teamUserIds.has(a.requesterId)
       )
     );
   }
@@ -3990,13 +4099,25 @@ function canActorAccessApproval(actor: User, approval: ApprovalRequest): boolean
   if (actor.role === 'superadmin' || actor.role === 'admin') return true;
   if (actor.privileges?.canManageApprovals === true && actor.role !== 'manager') return true;
   if (actor.role === 'manager') {
-    return (
+    if (
       !approval.approverId ||
       approval.approverId === actor.id ||
       (Boolean(approval.approverEmail) &&
         Boolean(actor.email) &&
         approval.approverEmail!.toLowerCase() === actor.email.toLowerCase())
+    ) {
+      return true;
+    }
+    const users = db.get('users') || [];
+    const reqUser = users.find((u) => u.id === approval.requesterId);
+    if (reqUser && reqUser.managerId === actor.id) return true;
+    const teams = db.get('teams') || [];
+    const myManagedTeamIds = new Set(
+      teams
+        .filter((tm) => tm.managerId === actor.id || tm.managerEmail?.toLowerCase() === actor.email.toLowerCase())
+        .map((tm) => tm.id)
     );
+    if (reqUser?.groupId && myManagedTeamIds.has(reqUser.groupId)) return true;
   }
   return false;
 }
@@ -6350,6 +6471,8 @@ const SEATING_MANAGER_ROLES: User['role'][] = ['superadmin', 'admin'];
 
 function canActorManageSeating(actor: User | null | undefined): boolean {
   if (!actor || actor.role === 'requester') return false;
+  // Team Managers have strictly view-only access to Seating & Floor Plans (when enabled by Super Admin)
+  if (actor.role === 'manager') return false;
   if (actor.role === 'superadmin') return true;
   if (actor.privileges?.canManageSeating !== undefined) {
     return Boolean(actor.privileges.canManageSeating);
@@ -6360,6 +6483,7 @@ function canActorManageSeating(actor: User | null | undefined): boolean {
 function canActorViewSeating(actor: User | null | undefined): boolean {
   if (!actor || actor.role === 'requester') return false;
   if (canActorManageSeating(actor)) return true;
+  if (actor.privileges?.canManageSeating === true) return true;
   if (actor.privileges?.canViewSeating !== undefined) {
     return Boolean(actor.privileges.canViewSeating);
   }
