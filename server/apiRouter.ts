@@ -1345,7 +1345,9 @@ apiRouter.patch('/users/:id', async (req: Request, res: Response) => {
     ...oldUser,
     ...updates,
     role: (!isAdmin && isSelf) ? oldUser.role : (updates.role || oldUser.role),
-    privileges: updates.privileges ? { ...(oldUser.privileges || {}), ...updates.privileges } : oldUser.privileges,
+    privileges: (!isAdmin && isSelf)
+      ? oldUser.privileges
+      : (updates.privileges ? { ...(oldUser.privileges || {}), ...updates.privileges } : oldUser.privileges),
   };
 
   // Hierarchy enforcement: each requester must have one assigned manager or admin and group
@@ -5444,6 +5446,10 @@ apiRouter.get('/custom-fields', (req: Request, res: Response) => {
 });
 
 apiRouter.post('/custom-fields', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor || (actor.role !== 'superadmin' && actor.role !== 'admin')) {
+    return res.status(403).json({ error: 'Access denied: Only Administrators and Super Administrators can manage custom ticket form fields.' });
+  }
   const fields = db.get('customFields');
   const newField: CustomFieldDefinition = {
     id: `cf-${Date.now()}`,
@@ -5465,14 +5471,16 @@ apiRouter.post('/custom-fields', (req: Request, res: Response) => {
   };
   db.set('customFields', [...fields, newField]);
 
-  const users = db.get('users');
-  const actor = getOptionalActor(req) || (db.get('currentUserId') ? users.find((u: User) => u.id === db.get('currentUserId')) : null) || users[0];
   logAudit(actor, 'custom_field.created', 'setting', newField.id, `Created dynamic ticket field "${newField.label}" (${newField.type})`);
 
   res.status(201).json(newField);
 });
 
 apiRouter.patch('/custom-fields/:id', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor || (actor.role !== 'superadmin' && actor.role !== 'admin')) {
+    return res.status(403).json({ error: 'Access denied: Only Administrators and Super Administrators can modify custom ticket form fields.' });
+  }
   const { id } = req.params;
   const fields = db.get('customFields');
   const idx = fields.findIndex((f) => f.id === id);
@@ -5481,27 +5489,31 @@ apiRouter.patch('/custom-fields/:id', (req: Request, res: Response) => {
   fields[idx] = { ...fields[idx], ...req.body };
   db.set('customFields', fields);
 
-  const users = db.get('users');
-  const actor = getOptionalActor(req) || (db.get('currentUserId') ? users.find((u: User) => u.id === db.get('currentUserId')) : null) || users[0];
   logAudit(actor, 'custom_field.updated', 'setting', id, `Updated configuration for ticket field "${fields[idx].label}"`);
 
   res.json(fields[idx]);
 });
 
 apiRouter.delete('/custom-fields/:id', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor || (actor.role !== 'superadmin' && actor.role !== 'admin')) {
+    return res.status(403).json({ error: 'Access denied: Only Administrators and Super Administrators can delete custom ticket form fields.' });
+  }
   const { id } = req.params;
   const fields = db.get('customFields');
   const filtered = fields.filter((f) => f.id !== id);
   db.set('customFields', filtered);
 
-  const users = db.get('users');
-  const actor = getOptionalActor(req) || (db.get('currentUserId') ? users.find((u: User) => u.id === db.get('currentUserId')) : null) || users[0];
   logAudit(actor, 'custom_field.deleted', 'setting', id, `Deleted dynamic custom field ${id}`);
 
   res.json({ success: true, id });
 });
 
 apiRouter.post('/custom-fields/reorder', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor || (actor.role !== 'superadmin' && actor.role !== 'admin')) {
+    return res.status(403).json({ error: 'Access denied: Only Administrators and Super Administrators can reorder custom ticket form fields.' });
+  }
   const { orderedIds } = req.body;
   if (!Array.isArray(orderedIds)) {
     return res.status(400).json({ error: 'orderedIds array required' });

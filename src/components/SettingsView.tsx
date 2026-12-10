@@ -172,24 +172,69 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 }) => {
   const allOrganizations = organizations && organizations.length > 0 ? organizations : [organization];
 
-  const [activeTab, setActiveTabState] = useState<
-    'profile' | 'users' | 'assets' | 'fields' | 'announcements' | 'default-gateway' | 'sla' | 'automations' | 'branding' | 'linux-host'
-  >(() => {
+  type SettingsTabId =
+    | 'profile'
+    | 'users'
+    | 'assets'
+    | 'fields'
+    | 'announcements'
+    | 'default-gateway'
+    | 'sla'
+    | 'automations'
+    | 'branding'
+    | 'linux-host';
+
+  const isTeamManager = currentUser.role === 'manager';
+  const isAdminStaff = currentUser.role === 'superadmin' || currentUser.role === 'admin';
+
+  const settingsTabs: { id: SettingsTabId; label: string; icon: React.ComponentType<{ className?: string }>; roles: UserRole[] }[] = [
+    { id: 'profile', label: 'My Profile & Role', icon: UserIcon, roles: ['superadmin', 'admin', 'manager', 'technician', 'requester', 'auditor', 'inventory_manager'] },
+    { id: 'users', label: 'User Directory & Registration', icon: Users, roles: ['superadmin', 'admin'] },
+    { id: 'assets', label: 'Hardware Assets & CMDB', icon: HardDrive, roles: ['superadmin', 'admin', 'inventory_manager'] },
+    { id: 'fields', label: 'Submit Ticket Form Editor', icon: Sliders, roles: ['superadmin', 'admin'] },
+    { id: 'announcements', label: 'Portal Announcements', icon: Megaphone, roles: ['superadmin', 'admin', 'technician'] },
+    { id: 'default-gateway', label: 'Helpdesk Email Gateway', icon: Mail, roles: ['superadmin', 'admin'] },
+    { id: 'sla', label: 'SLA Target Matrix', icon: Clock, roles: ['superadmin', 'admin'] },
+    { id: 'automations', label: 'Automation Rules', icon: Zap, roles: ['superadmin', 'admin'] },
+    { id: 'branding', label: 'Branding & Identity', icon: Palette, roles: ['superadmin'] },
+    { id: 'linux-host', label: 'Linux Self-Hosting Guide', icon: Terminal, roles: ['superadmin', 'admin'] },
+  ];
+
+  const allowedTabs = settingsTabs.filter((tab) => tab.roles.includes(currentUser.role));
+  const allowedTabIds = new Set<SettingsTabId>(allowedTabs.map((tab) => tab.id));
+
+  const [activeTab, setActiveTabState] = useState<SettingsTabId>(() => {
+    const normalizeTab = (raw: string | undefined | null): SettingsTabId | null => {
+      if (!raw) return null;
+      const mapped = (raw === 'admin-mailbox' ? 'default-gateway' : raw) as SettingsTabId;
+      return allowedTabIds.has(mapped) ? mapped : null;
+    };
     try {
-      const saved = sessionStorage.getItem('settings_active_tab');
-      if (saved === 'admin-mailbox') return 'default-gateway';
-      if (saved) return saved as any;
+      const saved = normalizeTab(sessionStorage.getItem('settings_active_tab'));
+      if (saved) return saved;
     } catch {}
-    if (initialTab === 'branding' && currentUser.role !== 'superadmin') return 'profile';
-    if (initialTab === 'admin-mailbox') return 'default-gateway';
-    return (initialTab as any) || 'profile';
+    const fromProp = normalizeTab(initialTab);
+    return fromProp || 'profile';
   });
-  const setActiveTab = (tab: any) => {
-    setActiveTabState(tab);
+
+  const setActiveTab = (tab: SettingsTabId) => {
+    const safeTab: SettingsTabId = allowedTabIds.has(tab) ? tab : 'profile';
+    setActiveTabState(safeTab);
     try {
-      sessionStorage.setItem('settings_active_tab', tab);
+      sessionStorage.setItem('settings_active_tab', safeTab);
     } catch {}
   };
+
+  useEffect(() => {
+    if (!allowedTabIds.has(activeTab)) {
+      setActiveTabState('profile');
+      try {
+        sessionStorage.setItem('settings_active_tab', 'profile');
+      } catch {}
+    }
+  }, [currentUser.id, currentUser.role, activeTab]);
+
+  const effectiveTab: SettingsTabId = allowedTabIds.has(activeTab) ? activeTab : 'profile';
 
   // -------------------------------------------------------------
   // Profile Management State (Super Admin & Admin Profile Editing)
@@ -1886,60 +1931,57 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* Header */}
       <div>
         <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-white flex items-center gap-2">
-          Helpdesk Administration &amp; System Configuration
+          {isTeamManager
+            ? 'My Profile & Password'
+            : isAdminStaff
+            ? 'Helpdesk Administration & System Configuration'
+            : 'My Profile & Account Settings'}
         </h1>
         <p className="text-xs text-slate-600 dark:text-slate-400">
-          Admin mailbox connectors, default reply gateway (POP3/SMTP/IMAP), dynamic form builder, SLAs, user directory, and Linux local hosting.
+          {isTeamManager
+            ? 'Manage your personal profile details and reset your account password.'
+            : isAdminStaff
+            ? 'Admin mailbox connectors, default reply gateway (POP3/SMTP/IMAP), dynamic form builder, SLAs, user directory, and Linux local hosting.'
+            : 'Update your personal profile information and manage your account password.'}
         </p>
       </div>
 
-      {/* Neumorphic Navigation Tab Deck with smooth horizontal scroll and clear active states */}
-      <div className="w-full overflow-x-auto custom-scrollbar pb-1">
-        <div className="inline-flex items-center gap-2 p-1.5 neu-flat rounded-2xl border border-slate-200 dark:border-white/10 min-w-max">
-          {[
-            { id: 'profile', label: 'My Profile & Role', icon: UserIcon, roles: ['superadmin', 'admin', 'manager', 'technician', 'requester', 'auditor', 'inventory_manager'] },
-            { id: 'users', label: 'User Directory & Registration', icon: Users, roles: ['superadmin', 'admin'] },
-            { id: 'assets', label: 'Hardware Assets & CMDB', icon: HardDrive, roles: ['superadmin', 'admin', 'inventory_manager'] },
-            { id: 'fields', label: 'Submit Ticket Form Editor', icon: Sliders, roles: ['superadmin', 'admin'] },
-            { id: 'announcements', label: 'Portal Announcements', icon: Megaphone, roles: ['superadmin', 'admin', 'technician'] },
-            { id: 'default-gateway', label: 'Helpdesk Email Gateway', icon: Mail, roles: ['superadmin', 'admin'] },
-            { id: 'sla', label: 'SLA Target Matrix', icon: Clock, roles: ['superadmin', 'admin'] },
-            { id: 'automations', label: 'Automation Rules', icon: Zap, roles: ['superadmin', 'admin'] },
-            { id: 'branding', label: 'Branding & Identity', icon: Palette, roles: ['superadmin'] },
-            { id: 'linux-host', label: 'Linux Self-Hosting Guide', icon: Terminal, roles: ['superadmin', 'admin'] },
-          ]
-            .filter((tab) => tab.roles.includes(currentUser.role))
-            .map((tab) => {
+      {/* Neumorphic Navigation Tab Deck (hidden when user only has Profile & Password access) */}
+      {allowedTabs.length > 1 && (
+        <div className="w-full overflow-x-auto custom-scrollbar pb-1">
+          <div className="inline-flex items-center gap-2 p-1.5 neu-flat rounded-2xl border border-slate-200 dark:border-white/10 min-w-max">
+            {allowedTabs.map((tab) => {
               const Icon = tab.icon;
-              const isActive = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                onClick={() => setActiveTab(tab.id as any)}
-                className={`flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-xl whitespace-nowrap transition-all cursor-pointer ${
-                  isActive
-                    ? 'neu-pressed text-cyan-700 dark:text-cyan-300 border border-cyan-500/40 shadow-inner'
-                    : 'neu-btn text-slate-800 dark:text-slate-200 hover:text-cyan-700 dark:hover:text-cyan-300'
-                }`}
-              >
-                <Icon className={`w-3.5 h-3.5 ${isActive ? 'text-cyan-600 dark:text-cyan-400' : 'text-slate-500 dark:text-slate-400'}`} />
-                {tab.label}
-              </button>
-            );
-          })}
+              const isActive = effectiveTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-xl whitespace-nowrap transition-all cursor-pointer ${
+                    isActive
+                      ? 'neu-pressed text-cyan-700 dark:text-cyan-300 border border-cyan-500/40 shadow-inner'
+                      : 'neu-btn text-slate-800 dark:text-slate-200 hover:text-cyan-700 dark:hover:text-cyan-300'
+                  }`}
+                >
+                  <Icon className={`w-3.5 h-3.5 ${isActive ? 'text-cyan-600 dark:text-cyan-400' : 'text-slate-500 dark:text-slate-400'}`} />
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* ============================================================= */}
-      {/* TAB: My Profile & Role (Super Admin & Admin Profile Editing)  */}
+      {/* TAB: My Profile & Role (Profile & Password Management)        */}
       {/* ============================================================= */}
-      {activeTab === 'profile' && (
+      {effectiveTab === 'profile' && (
         <div className="space-y-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h2 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
                 <UserIcon className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
-                Admin Profile Management &amp; Identity
+                {isAdminStaff ? 'Admin Profile Management & Identity' : 'Profile Details & Account Identity'}
               </h2>
               <p className="text-xs text-slate-600 dark:text-slate-400">
                 Update your official name, email address, job title/post, and phone number across the system.
@@ -2190,26 +2232,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               </div>
 
-              <div className="neu-flat p-4 rounded-2xl border border-slate-200 dark:border-white/10 space-y-2 text-xs">
-                <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                  <Shield className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
-                  Role Capabilities &amp; Access
+              {isAdminStaff && (
+                <div className="neu-flat p-4 rounded-2xl border border-slate-200 dark:border-white/10 space-y-2 text-xs">
+                  <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <Shield className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+                    Role Capabilities &amp; Access
+                  </div>
+                  <ul className="space-y-1.5 text-slate-700 dark:text-slate-300 text-[11px]">
+                    <li className="flex items-center gap-1.5">
+                      <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 font-bold" /> Ticket lifecycle &amp; administrative deletion rights
+                    </li>
+                    <li className="flex items-center gap-1.5">
+                      <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 font-bold" /> Hardware Asset lifecycle &amp; stats reporting
+                    </li>
+                    <li className="flex items-center gap-1.5">
+                      <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 font-bold" /> User directory &amp; self-registration management
+                    </li>
+                    <li className="flex items-center gap-1.5">
+                      <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 font-bold" /> Dynamic form builder &amp; SLA matrix configuration
+                    </li>
+                  </ul>
                 </div>
-                <ul className="space-y-1.5 text-slate-700 dark:text-slate-300 text-[11px]">
-                  <li className="flex items-center gap-1.5">
-                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 font-bold" /> Ticket lifecycle &amp; administrative deletion rights
-                  </li>
-                  <li className="flex items-center gap-1.5">
-                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 font-bold" /> Hardware Asset lifecycle &amp; stats reporting
-                  </li>
-                  <li className="flex items-center gap-1.5">
-                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 font-bold" /> User directory &amp; self-registration management
-                  </li>
-                  <li className="flex items-center gap-1.5">
-                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 font-bold" /> Dynamic form builder &amp; SLA matrix configuration
-                  </li>
-                </ul>
-              </div>
+              )}
 
               {/* Account Password Change Form */}
               <div className="neu-flat p-5 rounded-2xl border border-slate-200 dark:border-white/10 space-y-3">
@@ -2378,7 +2422,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* ============================================================= */}
       {/* TAB: User Management & Self-Registration Link                */}
       {/* ============================================================= */}
-      {activeTab === 'users' && (
+      {effectiveTab === 'users' && allowedTabIds.has('users') && (
         <div className="space-y-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
@@ -2988,7 +3032,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* ============================================================= */}
       {/* TAB: Hardware Assets & IT Inventory CMDB (Point 4)             */}
       {/* ============================================================= */}
-      {activeTab === 'assets' && (
+      {effectiveTab === 'assets' && allowedTabIds.has('assets') && (
         <div className="space-y-6">
           {/* Asset Form Modal for Full / Edit Operations */}
           <AssetFormModal
@@ -3797,7 +3841,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* ============================================================= */}
       {/* TAB 1: Submit Support Ticket Form Editor & Custom Fields */}
       {/* ============================================================= */}
-      {activeTab === 'fields' && (
+      {effectiveTab === 'fields' && allowedTabIds.has('fields') && (
         <TicketFormEditorPanel
           organization={organization}
           organizations={organizations}
@@ -3815,7 +3859,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* ============================================================= */}
       {/* TAB: End-User Portal Announcements                            */}
       {/* ============================================================= */}
-      {activeTab === 'announcements' && onCreateAnnouncement && onUpdateAnnouncement && onDeleteAnnouncement && (
+      {effectiveTab === 'announcements' && allowedTabIds.has('announcements') && onCreateAnnouncement && onUpdateAnnouncement && onDeleteAnnouncement && (
         <AnnouncementsManager
           announcements={announcements}
           currentUser={currentUser}
@@ -3828,7 +3872,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* ============================================================= */}
       {/* TAB: Default Organization Reply & Polling Gateway             */}
       {/* ============================================================= */}
-      {activeTab === 'default-gateway' && (
+      {effectiveTab === 'default-gateway' && allowedTabIds.has('default-gateway') && (
         <div className="neu-flat p-6 rounded-2xl border border-slate-200 dark:border-white/10 space-y-6 max-w-full overflow-x-hidden">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-slate-200 dark:border-white/10">
             <div>
@@ -4673,7 +4717,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* ============================================================= */}
       {/* TAB 4: SLA Policies & Target Timers (Super Admin Managed)     */}
       {/* ============================================================= */}
-      {activeTab === 'sla' && (
+      {effectiveTab === 'sla' && allowedTabIds.has('sla') && (
         <div className="neu-flat p-6 rounded-2xl border border-slate-200 dark:border-white/10 space-y-6 max-w-full overflow-x-hidden">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-200 dark:border-white/10">
             <div>
@@ -4955,7 +4999,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* ============================================================= */}
       {/* TAB 5: Automation Rules */}
       {/* ============================================================= */}
-      {activeTab === 'automations' && (
+      {effectiveTab === 'automations' && allowedTabIds.has('automations') && (
         <div className="neu-flat p-6 rounded-2xl border border-slate-200 dark:border-white/10 space-y-6 max-w-full overflow-x-hidden">
           {/* Header & Create Action */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-200 dark:border-white/10">
@@ -5220,7 +5264,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* ============================================================= */}
       {/* TAB 6: Branding & Portal Identity */}
       {/* ============================================================= */}
-      {activeTab === 'branding' && (
+      {effectiveTab === 'branding' && allowedTabIds.has('branding') && (
         <div className="neu-flat p-6 rounded-2xl border border-slate-200 dark:border-white/10 max-w-2xl space-y-4">
           <div>
             <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
@@ -5652,7 +5696,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* ============================================================= */}
       {/* TAB: Linux Self-Hosting Guide & Local Server Setup           */}
       {/* ============================================================= */}
-      {activeTab === 'linux-host' && (
+      {effectiveTab === 'linux-host' && allowedTabIds.has('linux-host') && (
         <div className="space-y-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>

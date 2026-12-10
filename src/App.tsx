@@ -513,6 +513,9 @@ export default function App() {
 
   const handleLogout = async () => {
     try {
+      sessionStorage.removeItem('settings_active_tab');
+    } catch {}
+    try {
       await api.logout();
       setFirstLoginTimerDismissed(false);
       setCurrentUser(null);

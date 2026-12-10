@@ -3199,6 +3199,21 @@ async function runTestSuite() {
           revokedHbForceJson?.active === false &&
           empStillOfflineRow?.isOnline === false
       );
+      // Team Manager cannot mutate Submit Ticket Form / custom fields (403), but can update own profile
+      const mgrCreateCfRes = await fetch(`${baseUrl}/api/custom-fields`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': managerUser.id },
+        body: JSON.stringify({ label: 'Blocked Manager Field', type: 'text' }),
+      });
+      const mgrSelfProfileRes = await fetch(`${baseUrl}/api/users/${managerUser.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': managerUser.id },
+        body: JSON.stringify({ title: 'Operations Team Manager' }),
+      });
+      assert(
+        'Team Manager is blocked (403) from custom ticket form field mutations while able to update own profile',
+        mgrCreateCfRes.status === 403 && mgrSelfProfileRes.status === 200
+      );
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
