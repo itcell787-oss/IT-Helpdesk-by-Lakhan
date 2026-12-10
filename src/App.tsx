@@ -15,6 +15,7 @@ import { ReportsView } from './components/ReportsView';
 import { EmailChannelsView } from './components/EmailChannelsView';
 import { SettingsView } from './components/SettingsView';
 import { SuperadminView } from './components/SuperadminView';
+import { SuperadminLiveUsersPanel } from './components/SuperadminLiveUsersPanel';
 import { NewTicketModal } from './components/NewTicketModal';
 import { CommandPalette } from './components/CommandPalette';
 import { AuthLoginModal } from './components/AuthLoginModal';
@@ -196,6 +197,34 @@ export default function App() {
   const knownTicketIdsRef = useRef<Set<string>>(new Set());
 
   const [firstLoginTimerDismissed, setFirstLoginTimerDismissed] = useState(false);
+  const [liveOnlineUsersCount, setLiveOnlineUsersCount] = useState<number>(0);
+
+  // Keep authenticated session presence live via lightweight heartbeat & refresh Super Admin online count
+  useEffect(() => {
+    if (!currentUser) {
+      setLiveOnlineUsersCount(0);
+      return;
+    }
+    const ping = () => {
+      api.sendHeartbeat().catch(() => {});
+      if (currentUser.role === 'superadmin') {
+        api
+          .getSuperadminLiveUsers()
+          .then((res) => setLiveOnlineUsersCount(res?.summary?.onlineCount || 0))
+          .catch(() => {});
+      }
+    };
+    ping();
+    const interval = setInterval(ping, 30_000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') ping();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [currentUser]);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -515,7 +544,7 @@ export default function App() {
       } else if (activeView === 'assets') {
         setActiveView('portal');
         setPortalInitialTab('my-assets');
-      } else if (['settings', 'superadmin', 'superadmin-attendance', 'approvals', 'reports', 'email-channels', 'seating-plans', 'settings-profile', 'settings-mailbox'].includes(activeView)) {
+      } else if (['settings', 'superadmin', 'superadmin-attendance', 'superadmin-live-users', 'approvals', 'reports', 'email-channels', 'seating-plans', 'settings-profile', 'settings-mailbox'].includes(activeView)) {
         setActiveView('portal');
         setPortalInitialTab('home');
       }
@@ -535,7 +564,7 @@ export default function App() {
     // Inventory manager cannot view or manage tickets; seating plans permitted only if explicitly granted
     if (currentUser.role === 'inventory_manager') {
       if (
-        ['dashboard', 'tickets', 'tickets-my', 'tickets-unassigned', 'tickets-critical', 'ticket-detail', 'approvals', 'reports', 'email-channels', 'superadmin', 'superadmin-attendance'].includes(activeView) ||
+        ['dashboard', 'tickets', 'tickets-my', 'tickets-unassigned', 'tickets-critical', 'ticket-detail', 'approvals', 'reports', 'email-channels', 'superadmin', 'superadmin-attendance', 'superadmin-live-users'].includes(activeView) ||
         (activeView === 'seating-plans' && !hasSeatingAccess)
       ) {
         setActiveView('assets');
@@ -553,7 +582,7 @@ export default function App() {
           privs?.canManageTickets !== false);
 
       if (
-        ['reports', 'email-channels', 'superadmin', 'superadmin-attendance'].includes(activeView) ||
+        ['reports', 'email-channels', 'superadmin', 'superadmin-attendance', 'superadmin-live-users'].includes(activeView) ||
         (activeView === 'seating-plans' && !hasSeatingAccess) ||
         (['tickets', 'tickets-my', 'tickets-unassigned', 'tickets-critical', 'ticket-detail'].includes(activeView) && !hasManagerTicketAccess)
       ) {
@@ -1382,7 +1411,7 @@ export default function App() {
                 setSelectedTicketId(null);
                 return;
               }
-              if (['dashboard', 'settings', 'superadmin', 'superadmin-attendance', 'approvals', 'reports', 'email-channels'].includes(view)) {
+              if (['dashboard', 'settings', 'superadmin', 'superadmin-attendance', 'superadmin-live-users', 'approvals', 'reports', 'email-channels'].includes(view)) {
                 setPortalInitialTab('home');
                 setActiveView('portal');
                 setSelectedTicketId(null);
@@ -1428,6 +1457,7 @@ export default function App() {
             collapsed={sidebarCollapsed}
             onToggleCollapse={() => setSidebarCollapsed(!sidebarCollapsed)}
             ticketCounts={ticketCounts}
+            liveOnlineCount={currentUser.role === 'superadmin' ? liveOnlineUsersCount : undefined}
           />
         )}
 
@@ -1924,7 +1954,7 @@ export default function App() {
               />
             )}
 
-            {currentUser && (activeView === 'superadmin' || activeView === 'superadmin-attendance') && currentUser.role !== 'superadmin' && (
+            {currentUser && (activeView === 'superadmin' || activeView === 'superadmin-attendance' || activeView === 'superadmin-live-users') && currentUser.role !== 'superadmin' && (
               <div className="max-w-md mx-auto my-12 p-8 neu-flat rounded-2xl border border-rose-300 dark:border-rose-900/60 text-center space-y-4">
                 <div className="w-12 h-12 rounded-xl bg-rose-100 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-700/50 flex items-center justify-center mx-auto text-rose-600 dark:text-rose-400">
                   <ShieldAlert className="w-6 h-6" />
@@ -1932,7 +1962,7 @@ export default function App() {
                 <div>
                   <h3 className="text-base font-bold text-slate-900 dark:text-white">Super Admin Access Required</h3>
                   <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
-                    The Super Admin Console and Technician Attendance &amp; Overtime controls are strictly reserved for the Super Administrator. Technicians, managers, and standard administrators do not have access.
+                    The Super Admin Console, Live Users Monitor, and Technician Attendance &amp; Overtime controls are strictly reserved for the Super Administrator. Technicians, managers, and standard administrators do not have access.
                   </p>
                 </div>
                 <button
@@ -1942,6 +1972,13 @@ export default function App() {
                   Return to Tickets
                 </button>
               </div>
+            )}
+
+            {currentUser && activeView === 'superadmin-live-users' && currentUser.role === 'superadmin' && (
+              <SuperadminLiveUsersPanel
+                currentUserId={currentUser.id}
+                onOnlineCountChange={setLiveOnlineUsersCount}
+              />
             )}
 
             {currentUser && (activeView === 'superadmin' || activeView === 'superadmin-attendance') && currentUser.role === 'superadmin' && superadminStats && (

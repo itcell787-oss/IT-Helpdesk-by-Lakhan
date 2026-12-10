@@ -131,6 +131,14 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
   const [assetToDelete, setAssetToDelete] = useState<Asset | null>(null);
   const [showStatsModal, setShowStatsModal] = useState(false);
 
+  // Compulsory User Assignment Modal when updating Lifecycle Status to "In Service" directly from main page
+  const [inServiceAssignTargets, setInServiceAssignTargets] = useState<Asset[] | null>(null);
+  const [inServiceAssignIsBulk, setInServiceAssignIsBulk] = useState(false);
+  const [inServiceSelectedUserId, setInServiceSelectedUserId] = useState<string | undefined>(undefined);
+  const [inServiceAssignError, setInServiceAssignError] = useState<string | null>(null);
+  const [inServiceSubmitting, setInServiceSubmitting] = useState(false);
+  const [statusActionError, setStatusActionError] = useState<string | null>(null);
+
   // Configurable Asset Limits & Pagination: 25 (default), 50, 200, or Custom up to 500
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(25);
@@ -144,6 +152,7 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
 
   const canManage = currentUserRole === 'superadmin' || currentUserRole === 'admin' || currentUserRole === 'inventory_manager';
   const isCostVisible = currentUserRole !== 'manager';
+  const canViewCmdbStats = currentUserRole !== 'manager' && currentUser?.role !== 'manager';
 
   // Format currency helper
   const formatCost = (amt: number) => `${defaultCurrency}${amt.toLocaleString('en-IN')}`;
@@ -388,11 +397,21 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
 
   const handleBulkUpdateStatus = async (status: Asset['lifecycleStatus']) => {
     if (markedAssetIds.length === 0 || !onUpdateAsset) return;
+    setStatusActionError(null);
+    if (status === 'in_service') {
+      const targets = assets.filter((a) => markedAssetIds.includes(a.id));
+      if (targets.length === 0) return;
+      setInServiceAssignTargets(targets);
+      setInServiceAssignIsBulk(true);
+      setInServiceSelectedUserId(targets.length === 1 ? targets[0].assignedUserId : undefined);
+      setInServiceAssignError(null);
+      return;
+    }
     for (const id of markedAssetIds) {
       const updates: Partial<Asset> = { lifecycleStatus: status };
       if (status === 'in_stock' || status === 'retired') {
-        updates.assignedUserId = undefined;
-        updates.assignedUserName = undefined;
+        updates.assignedUserId = null as any;
+        updates.assignedUserName = null as any;
       }
       await onUpdateAsset(id, updates);
     }
@@ -401,15 +420,55 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
 
   const handleQuickStatusChange = async (asset: Asset, newStatus: Asset['lifecycleStatus']) => {
     if (!onUpdateAsset) return;
+    setStatusActionError(null);
+    if (newStatus === 'in_service') {
+      // Compulsory user assignment directly on IT Asset & Inventory main page
+      setInServiceAssignTargets([asset]);
+      setInServiceAssignIsBulk(false);
+      setInServiceSelectedUserId(asset.assignedUserId || undefined);
+      setInServiceAssignError(null);
+      return;
+    }
     try {
       const updates: Partial<Asset> = { lifecycleStatus: newStatus };
       if (newStatus === 'in_stock' || newStatus === 'retired') {
-        updates.assignedUserId = undefined;
-        updates.assignedUserName = undefined;
+        updates.assignedUserId = null as any;
+        updates.assignedUserName = null as any;
       }
       await onUpdateAsset(asset.id, updates);
     } catch (err: any) {
-      alert(err.message || 'Failed to update asset status');
+      setStatusActionError(err?.message || 'Failed to update asset status');
+    }
+  };
+
+  const handleConfirmInServiceAssignment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inServiceAssignTargets || inServiceAssignTargets.length === 0 || !onUpdateAsset) return;
+    const selectedUser = inServiceSelectedUserId ? users.find((u) => u.id === inServiceSelectedUserId) : null;
+    if (!selectedUser) {
+      setInServiceAssignError('Please select a user. Assigning an employee is compulsory when setting status to "In Service".');
+      return;
+    }
+    setInServiceSubmitting(true);
+    setInServiceAssignError(null);
+    try {
+      for (const target of inServiceAssignTargets) {
+        await onUpdateAsset(target.id, {
+          lifecycleStatus: 'in_service',
+          assignedUserId: selectedUser.id,
+          assignedUserName: selectedUser.name,
+        });
+      }
+      if (inServiceAssignIsBulk) {
+        setMarkedAssetIds([]);
+      }
+      setInServiceAssignTargets(null);
+      setInServiceAssignIsBulk(false);
+      setInServiceSelectedUserId(undefined);
+    } catch (err: any) {
+      setInServiceAssignError(err?.message || 'Failed to assign user and update status to In Service.');
+    } finally {
+      setInServiceSubmitting(false);
     }
   };
 
@@ -592,6 +651,7 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
         }}
         users={users}
         initialData={assetToEdit}
+        defaultCurrency={defaultCurrency}
         title={assetToEdit ? `Edit Hardware Asset: ${assetToEdit.name}` : 'Add New Hardware Asset'}
         onSubmit={(payload) => {
           if (assetToEdit && onUpdateAsset) {
@@ -601,6 +661,146 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
           }
         }}
       />
+
+      {/* Compulsory Assign User Modal when updating Lifecycle Status to "In Service" on Main Page */}
+      {inServiceAssignTargets && inServiceAssignTargets.length > 0 && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
+          <div className="glass-modal max-w-lg w-full p-6 rounded-2xl border border-emerald-500/35 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-200 dark:border-white/10">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2.5 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/25">
+                  <UserCheck className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                    Assign User for &ldquo;In Service&rdquo;
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Selecting an employee is compulsory when setting inventory status to In Service.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!inServiceSubmitting) {
+                    setInServiceAssignTargets(null);
+                    setInServiceAssignError(null);
+                  }
+                }}
+                className="p-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg hover:bg-slate-100 dark:hover:bg-white/5 cursor-pointer"
+                aria-label="Close modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmInServiceAssignment} className="space-y-4">
+              {/* Target Inventory Summary */}
+              <div className="p-3 rounded-xl bg-slate-100/80 dark:bg-slate-900/70 border border-slate-200 dark:border-white/10 space-y-1.5">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  {inServiceAssignTargets.length === 1
+                    ? 'Inventory Item'
+                    : `Selected Inventory Items (${inServiceAssignTargets.length})`}
+                </div>
+                <div className="max-h-28 overflow-y-auto custom-scrollbar space-y-1">
+                  {inServiceAssignTargets.map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex items-center justify-between gap-2 text-xs text-slate-800 dark:text-slate-200"
+                    >
+                      <div className="truncate min-w-0">
+                        <span className="font-mono font-bold text-cyan-700 dark:text-cyan-400 mr-1.5">{item.id}</span>
+                        <span className="font-semibold">{item.name}</span>
+                      </div>
+                      <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400 shrink-0">
+                        {item.serialNumber}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {inServiceAssignError && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-semibold flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{inServiceAssignError}</span>
+                </div>
+              )}
+
+              {/* Searchable Employee Selector */}
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                  <span>Assign Employee *</span>
+                  <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-rose-100 text-rose-700 dark:bg-rose-950/70 dark:text-rose-300">
+                    Required
+                  </span>
+                </label>
+                <SearchableEmployeeSelect
+                  users={users}
+                  selectedUserId={inServiceSelectedUserId}
+                  allowUnassigned={false}
+                  unassignedLabel="Select an employee to assign..."
+                  placeholder="Search by employee name, email, code, department..."
+                  onSelect={(selected) => {
+                    setInServiceSelectedUserId(selected?.id);
+                    setInServiceAssignError(null);
+                  }}
+                />
+                <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                  The asset will be marked <strong className="text-emerald-700 dark:text-emerald-400">In Service</strong> and linked directly to the selected employee (and synced with their floor plan desk if seated).
+                </p>
+              </div>
+
+              <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-200 dark:border-white/10">
+                <button
+                  type="button"
+                  disabled={inServiceSubmitting}
+                  onClick={() => {
+                    setInServiceAssignTargets(null);
+                    setInServiceAssignError(null);
+                  }}
+                  className="px-3.5 py-2 text-xs font-semibold rounded-xl text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-white/5 border border-slate-200 dark:border-white/10 transition-colors cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!inServiceSelectedUserId || inServiceSubmitting}
+                  className={`flex items-center gap-1.5 px-4 py-2 text-xs font-bold rounded-xl shadow-sm transition-all ${
+                    !inServiceSelectedUserId || inServiceSubmitting
+                      ? 'bg-slate-200 text-slate-400 dark:bg-slate-800 dark:text-slate-500 cursor-not-allowed'
+                      : 'bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer'
+                  }`}
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  {inServiceSubmitting
+                    ? 'Updating...'
+                    : inServiceAssignTargets.length === 1
+                    ? 'Assign & Set In Service'
+                    : `Assign & Set ${inServiceAssignTargets.length} Items In Service`}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {statusActionError && (
+        <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-semibold flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{statusActionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setStatusActionError(null)}
+            className="p-1 rounded hover:bg-rose-200/50 dark:hover:bg-rose-900/50 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Bulk Delete Modal (Point 5) */}
       {showBulkDeleteModal && (
@@ -950,15 +1150,17 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          <button
-            type="button"
-            onClick={() => setShowStatsModal(true)}
-            className="neu-btn flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-xl text-indigo-700 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 cursor-pointer shadow-xs"
-            title="CMDB Statistics & Filter Analytics (Inventory Count, Total Cost, Category & Status Breakdown)"
-          >
-            <BarChart3 className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-            <span>CMDB Statistics</span>
-          </button>
+          {canViewCmdbStats && (
+            <button
+              type="button"
+              onClick={() => setShowStatsModal(true)}
+              className="neu-btn flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-xl text-indigo-700 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 cursor-pointer shadow-xs"
+              title="CMDB Statistics & Filter Analytics (Inventory Count, Total Cost, Category & Status Breakdown)"
+            >
+              <BarChart3 className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+              <span>CMDB Statistics</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -1151,14 +1353,16 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setShowStatsModal(true)}
-              className="neu-btn px-3.5 py-2 text-xs font-bold text-indigo-700 dark:text-indigo-300 rounded-xl flex items-center gap-1.5 hover:scale-[1.02] transition-transform cursor-pointer shadow-xs"
-            >
-              <BarChart3 className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-              <span>Open CMDB Statistics</span>
-            </button>
+            {canViewCmdbStats && (
+              <button
+                type="button"
+                onClick={() => setShowStatsModal(true)}
+                className="neu-btn px-3.5 py-2 text-xs font-bold text-indigo-700 dark:text-indigo-300 rounded-xl flex items-center gap-1.5 hover:scale-[1.02] transition-transform cursor-pointer shadow-xs"
+              >
+                <BarChart3 className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                <span>Open CMDB Statistics</span>
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -1761,8 +1965,8 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
         </div>
       </div>
 
-      {/* CMDB Statistics & Filter Analytics Modal (Point 5) */}
-      {showStatsModal && (
+      {/* CMDB Statistics & Filter Analytics Modal (Point 5) - permanently disabled for Team Managers */}
+      {canViewCmdbStats && showStatsModal && (
         <CmdbStatisticsPanel
           assets={assets}
           users={users}

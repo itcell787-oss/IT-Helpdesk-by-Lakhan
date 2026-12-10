@@ -128,13 +128,28 @@ export const AssetFormModal: React.FC<AssetFormModalProps> = ({
   // Handle Unassigned (In Pool) toggle
   const handleToggleUnassigned = (unassigned: boolean) => {
     setIsUnassignedPool(unassigned);
+    setFormError(null);
     if (unassigned) {
       setAssignedUserId(undefined);
-      setLifecycleStatus('in_stock');
+      if (lifecycleStatus === 'in_service') {
+        setLifecycleStatus('in_stock');
+      }
     } else {
       if (lifecycleStatus === 'in_stock') {
         setLifecycleStatus('in_service');
       }
+    }
+  };
+
+  // Handle Lifecycle Status change: "In Service" immediately unlocks Assigned Employee selection
+  const handleLifecycleStatusChange = (newStatus: Asset['lifecycleStatus']) => {
+    setLifecycleStatus(newStatus);
+    setFormError(null);
+    if (newStatus === 'in_service') {
+      setIsUnassignedPool(false);
+    } else if (newStatus === 'in_stock' || newStatus === 'retired') {
+      setIsUnassignedPool(true);
+      setAssignedUserId(undefined);
     }
   };
 
@@ -163,7 +178,20 @@ export const AssetFormModal: React.FC<AssetFormModalProps> = ({
       return;
     }
 
+    const effectiveStatus: Asset['lifecycleStatus'] =
+      lifecycleStatus === 'in_service'
+        ? 'in_service'
+        : isUnassignedPool && lifecycleStatus === 'in_stock'
+        ? 'in_stock'
+        : lifecycleStatus;
+
     const assignedUser = !isUnassignedPool && assignedUserId ? users.find((u) => u.id === assignedUserId) : null;
+
+    // Compulsory user selection whenever Lifecycle Status is "In Service"
+    if (effectiveStatus === 'in_service' && !assignedUser) {
+      setFormError('Assigned Employee is compulsory when Lifecycle Status is set to "In Service". Please select a user.');
+      return;
+    }
 
     // Convert customFields array to dictionary
     const customFieldsObj: Record<string, string> = {};
@@ -172,6 +200,8 @@ export const AssetFormModal: React.FC<AssetFormModalProps> = ({
         customFieldsObj[cf.key.trim()] = cf.value.trim();
       }
     }
+
+    const shouldClearAssignee = isUnassignedPool || effectiveStatus === 'in_stock' || effectiveStatus === 'retired';
 
     const payload: Partial<Asset> = {
       name: name.trim(),
@@ -182,9 +212,9 @@ export const AssetFormModal: React.FC<AssetFormModalProps> = ({
       locationDesk: locationDesk.trim() || undefined,
       costCurrency,
       purchaseCost: purchaseCost ? Number(purchaseCost) : undefined,
-      lifecycleStatus: isUnassignedPool ? 'in_stock' : lifecycleStatus,
-      assignedUserId: assignedUser?.id,
-      assignedUserName: assignedUser?.name,
+      lifecycleStatus: effectiveStatus,
+      assignedUserId: shouldClearAssignee ? (null as any) : assignedUser?.id,
+      assignedUserName: shouldClearAssignee ? (null as any) : assignedUser?.name,
       purchaseDate,
       warrantyPeriod,
       warrantyExpiry,
@@ -372,11 +402,22 @@ export const AssetFormModal: React.FC<AssetFormModalProps> = ({
           </div>
 
           {/* Row 4: Assignment (Assigned Employee + Unassigned in Pool Toggle) */}
-          <div className="p-3.5 rounded-2xl neu-flat border border-slate-200 dark:border-white/10 space-y-3">
-            <div className="flex items-center justify-between">
+          <div
+            className={`p-3.5 rounded-2xl neu-flat border space-y-3 transition-colors ${
+              lifecycleStatus === 'in_service' && !assignedUserId
+                ? 'border-amber-400 dark:border-amber-500/70 bg-amber-50/40 dark:bg-amber-950/20'
+                : 'border-slate-200 dark:border-white/10'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <label className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
                 <UserCheck className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
                 Assigned Employee / Hardware Allocation
+                {lifecycleStatus === 'in_service' && (
+                  <span className="ml-1 px-2 py-0.5 text-[10px] font-bold rounded-md bg-rose-100 text-rose-700 dark:bg-rose-950/70 dark:text-rose-300 border border-rose-300 dark:border-rose-700/60">
+                    * Compulsory for In Service
+                  </span>
+                )}
               </label>
 
               {/* Unassigned (In Pool) checkbox toggle */}
@@ -396,9 +437,15 @@ export const AssetFormModal: React.FC<AssetFormModalProps> = ({
                 users={users}
                 selectedUserId={assignedUserId}
                 disabled={isUnassignedPool}
-                allowUnassigned={true}
-                placeholder="Search by employee name, email, department (1000+ staff)..."
+                allowUnassigned={lifecycleStatus !== 'in_service'}
+                unassignedLabel={
+                  lifecycleStatus === 'in_service'
+                    ? 'Select an employee (Required for In Service)...'
+                    : 'Unassigned (In Pool / Available)'
+                }
+                placeholder="Search by employee name, email, employee code, department..."
                 onSelect={(selected) => {
+                  setFormError(null);
                   if (selected) {
                     setAssignedUserId(selected.id);
                     setIsUnassignedPool(false);
@@ -412,8 +459,16 @@ export const AssetFormModal: React.FC<AssetFormModalProps> = ({
                   }
                 }}
               />
-              <span className="text-[10px] text-slate-500 dark:text-slate-400 font-medium block">
-                {isUnassignedPool
+              <span
+                className={`text-[10px] font-medium block ${
+                  lifecycleStatus === 'in_service' && !assignedUserId
+                    ? 'text-amber-700 dark:text-amber-300 font-semibold'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              >
+                {lifecycleStatus === 'in_service' && !assignedUserId
+                  ? 'You must select an employee above before saving this inventory item as "In Service".'
+                  : isUnassignedPool
                   ? 'Device is stored in IT inventory pool and available for immediate reissue.'
                   : 'Assigned to verified staff member with direct custody and asset tracking.'}
               </span>
@@ -428,7 +483,7 @@ export const AssetFormModal: React.FC<AssetFormModalProps> = ({
               </label>
               <select
                 value={lifecycleStatus}
-                onChange={(e) => setLifecycleStatus(e.target.value as Asset['lifecycleStatus'])}
+                onChange={(e) => handleLifecycleStatusChange(e.target.value as Asset['lifecycleStatus'])}
                 className="w-full px-3 py-2 text-xs font-semibold neu-select bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-white/15 rounded-xl text-slate-900 dark:text-slate-100 cursor-pointer"
               >
                 <option value="in_service">In Service (Active / Deployed)</option>

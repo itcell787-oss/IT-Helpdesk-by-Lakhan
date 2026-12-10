@@ -2963,6 +2963,242 @@ async function runTestSuite() {
         body: JSON.stringify({ assets: [{ name: 'Email License', type: 'software_license' }] }),
       });
       assert('Team Manager is blocked (403) from bulk-creating assets', resMgrBulk.status === 403);
+
+      // 3. Compulsory user assignment when setting lifecycleStatus to "in_service"
+      const targetEmployee = (db.get('users') || []).find((u: User) => u.role === 'requester') || superadmin;
+
+      // 3a. POST /api/assets with in_service and NO user must fail with 400
+      const resCreateInServiceNoUser = await fetch(`${baseUrl}/api/assets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          name: 'Unassigned Service Laptop',
+          type: 'laptop',
+          lifecycleStatus: 'in_service',
+        }),
+      });
+      assert(
+        'POST /api/assets rejects lifecycleStatus=in_service without an assigned user (400)',
+        resCreateInServiceNoUser.status === 400
+      );
+
+      // 3b. Create an in_stock asset, then PATCH to in_service without user -> 400
+      const resCreatePool = await fetch(`${baseUrl}/api/assets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          name: 'Pool Laptop For Transition',
+          type: 'laptop',
+          lifecycleStatus: 'in_stock',
+        }),
+      });
+      const poolAsset = (await resCreatePool.json()) as any;
+
+      const resPatchNoUser = await fetch(`${baseUrl}/api/assets/${poolAsset.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({ lifecycleStatus: 'in_service' }),
+      });
+      assert(
+        'PATCH /api/assets/:id rejects switching unassigned asset to in_service without a user (400)',
+        resPatchNoUser.status === 400
+      );
+
+      // 3c. PATCH to in_service WITH assignedUserId succeeds (200) and persists user
+      const resPatchWithUser = await fetch(`${baseUrl}/api/assets/${poolAsset.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          lifecycleStatus: 'in_service',
+          assignedUserId: targetEmployee.id,
+          assignedUserName: targetEmployee.name,
+        }),
+      });
+      const patchedInService = (await resPatchWithUser.json()) as any;
+      assert(
+        'PATCH /api/assets/:id succeeds when switching to in_service with an assigned user',
+        resPatchWithUser.status === 200 &&
+          patchedInService.lifecycleStatus === 'in_service' &&
+          patchedInService.assignedUserId === targetEmployee.id &&
+          patchedInService.assignedUserName === targetEmployee.name
+      );
+
+      // 3d. Switching back to in_stock clears assigned user cleanly
+      const resPatchBackToStock = await fetch(`${baseUrl}/api/assets/${poolAsset.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({ lifecycleStatus: 'in_stock' }),
+      });
+      const patchedStock = (await resPatchBackToStock.json()) as any;
+      assert(
+        'PATCH /api/assets/:id clears assigned user when moving back to in_stock',
+        resPatchBackToStock.status === 200 &&
+          patchedStock.lifecycleStatus === 'in_stock' &&
+          !patchedStock.assignedUserId &&
+          !patchedStock.assignedUserName
+      );
+
+      // 3e. Bulk status update to in_service rejects unassigned assets without assignedUserId, and succeeds with assignedUserId
+      const resBulkInServiceFail = await fetch(`${baseUrl}/api/assets/bulk-update-status`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({ assetIds: [poolAsset.id], status: 'in_service' }),
+      });
+      const resBulkInServiceOk = await fetch(`${baseUrl}/api/assets/bulk-update-status`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({
+          assetIds: [poolAsset.id],
+          status: 'in_service',
+          assignedUserId: targetEmployee.id,
+        }),
+      });
+      const refreshedAfterBulk = (db.get('assets') || []).find((a: any) => a.id === poolAsset.id);
+      assert(
+        'POST /api/assets/bulk-update-status requires assignedUserId for in_service (400 without, 200 with)',
+        resBulkInServiceFail.status === 400 &&
+          resBulkInServiceOk.status === 200 &&
+          refreshedAfterBulk?.lifecycleStatus === 'in_service' &&
+          refreshedAfterBulk?.assignedUserId === targetEmployee.id
+      );
+
+      // 4. Super Admin Live Users Monitor (RBAC, Login -> Live Online, Heartbeat, Logout -> Offline Since, Force Logout)
+      const resLiveUnauth = await fetch(`${baseUrl}/api/superadmin/live-users`);
+      const resLiveNonAdmin = await fetch(`${baseUrl}/api/superadmin/live-users`, {
+        headers: { 'x-user-id': managerUser.id },
+      });
+      assert(
+        'GET /api/superadmin/live-users enforces Super Admin RBAC (401 unauth, 403 manager)',
+        resLiveUnauth.status === 401 && resLiveNonAdmin.status === 403
+      );
+
+      // Ensure targetEmployee has a clean session slate & known password before logging in via /api/auth/login
+      const { activeSessions: liveSessionMap } = await import('../server/apiRouter');
+      for (const [tok, sess] of Array.from(liveSessionMap.entries())) {
+        if (sess.userId === targetEmployee.id) liveSessionMap.delete(tok);
+      }
+      const allUsersNow = db.get('users') || [];
+      const empIdx = allUsersNow.findIndex((u: User) => u.id === targetEmployee.id);
+      if (empIdx !== -1) {
+        allUsersNow[empIdx].password = 'LiveTest@123';
+        db.set('users', allUsersNow);
+      }
+      const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0) Chrome/126.0.0.0' },
+        body: JSON.stringify({ email: targetEmployee.email, password: 'LiveTest@123', portalType: 'user' }),
+      });
+      const loginJson = (await loginRes.json()) as any;
+      const empSessionToken = loginJson?.sessionToken;
+
+      const hbRes = await fetch(`${baseUrl}/api/auth/heartbeat`, {
+        method: 'POST',
+        headers: { 'x-session-token': empSessionToken },
+      });
+      const hbJson = (await hbRes.json()) as any;
+
+      const liveAfterLoginRes = await fetch(`${baseUrl}/api/superadmin/live-users`, {
+        headers: { 'x-user-id': superadmin.id },
+      });
+      const liveAfterLogin = (await liveAfterLoginRes.json()) as any;
+      const empLiveRow = (liveAfterLogin?.users || []).find((u: any) => u.userId === targetEmployee.id);
+      assert(
+        'Logged-in user appears Live Online with lastLoginAt, active session, device label, and null offlineSince',
+        loginRes.status === 200 &&
+          hbRes.status === 200 &&
+          hbJson?.active === true &&
+          liveAfterLoginRes.status === 200 &&
+          Boolean(empLiveRow) &&
+          empLiveRow.isOnline === true &&
+          empLiveRow.activeSessionCount >= 1 &&
+          Boolean(empLiveRow.lastLoginAt) &&
+          empLiveRow.offlineSince === null &&
+          empLiveRow.deviceLabel === 'Chrome · Windows'
+      );
+
+      // Log out user -> immediately transitions to offline with offlineSince & preserved lastLoginAt
+      const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: { 'x-session-token': empSessionToken },
+      });
+      const liveAfterLogoutRes = await fetch(`${baseUrl}/api/superadmin/live-users`, {
+        headers: { 'x-user-id': superadmin.id },
+      });
+      const liveAfterLogout = (await liveAfterLogoutRes.json()) as any;
+      const empOfflineRow = (liveAfterLogout?.users || []).find((u: any) => u.userId === targetEmployee.id);
+      assert(
+        'Logged-out user transitions to Offline with preserved lastLoginAt and populated offlineSince timestamp',
+        logoutRes.status === 200 &&
+          Boolean(empOfflineRow) &&
+          empOfflineRow.isOnline === false &&
+          Boolean(empOfflineRow.lastLoginAt) &&
+          Boolean(empOfflineRow.offlineSince) &&
+          typeof empOfflineRow.offlineDurationMs === 'number'
+      );
+
+      // Re-login and test Super Admin Force Logout (and confirm non-superadmin receives 403)
+      const reloginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: targetEmployee.email, password: 'LiveTest@123', portalType: 'user' }),
+      });
+      const forceReloginJson = (await reloginRes.json()) as any;
+      const empForceToken = String(forceReloginJson?.sessionToken || '');
+      const forceForbidden = await fetch(`${baseUrl}/api/superadmin/live-users/${targetEmployee.id}/force-logout`, {
+        method: 'POST',
+        headers: { 'x-user-id': managerUser.id },
+      });
+      const forceOk = await fetch(`${baseUrl}/api/superadmin/live-users/${targetEmployee.id}/force-logout`, {
+        method: 'POST',
+        headers: { 'x-user-id': superadmin.id },
+      });
+      const forceOkJson = (await forceOk.json()) as any;
+      const liveAfterForceRes = await fetch(`${baseUrl}/api/superadmin/live-users`, {
+        headers: { 'x-user-id': superadmin.id },
+      });
+      const liveAfterForce = (await liveAfterForceRes.json()) as any;
+      const empForcedRow = (liveAfterForce?.users || []).find((u: any) => u.userId === targetEmployee.id);
+      const superadminLiveRow = (liveAfterForce?.users || []).find((u: any) => u.userId === superadmin.id);
+      assert(
+        'Super Admin force-logout terminates live user session (403 for non-superadmin) and records offlineSince',
+        reloginRes.status === 200 &&
+          forceForbidden.status === 403 &&
+          forceOk.status === 200 &&
+          forceOkJson?.terminatedSessions >= 1 &&
+          empForcedRow?.isOnline === false &&
+          Boolean(empForcedRow?.offlineSince)
+      );
+
+      assert(
+        'Viewing Super Admin is tracked as Online even when session was restored without fresh login',
+        Boolean(superadminLiveRow) &&
+          superadminLiveRow.isOnline === true &&
+          superadminLiveRow.offlineSince === null &&
+          Boolean(superadminLiveRow.lastLoginAt)
+      );
+
+      // Revoked session tokens (explicit logout or force-logout) must NOT re-hydrate on heartbeat
+      const revokedHbLogoutRes = await fetch(`${baseUrl}/api/auth/heartbeat`, {
+        method: 'POST',
+        headers: { 'x-user-id': targetEmployee.id, 'x-session-token': empSessionToken },
+      });
+      const revokedHbLogoutJson = (await revokedHbLogoutRes.json()) as any;
+      const revokedHbForceRes = await fetch(`${baseUrl}/api/auth/heartbeat`, {
+        method: 'POST',
+        headers: { 'x-user-id': targetEmployee.id, 'x-session-token': empForceToken },
+      });
+      const revokedHbForceJson = (await revokedHbForceRes.json()) as any;
+      const liveAfterRevokedHbRes = await fetch(`${baseUrl}/api/superadmin/live-users`, {
+        headers: { 'x-user-id': superadmin.id },
+      });
+      const liveAfterRevokedHb = (await liveAfterRevokedHbRes.json()) as any;
+      const empStillOfflineRow = (liveAfterRevokedHb?.users || []).find((u: any) => u.userId === targetEmployee.id);
+      assert(
+        'Revoked session tokens return active:false on heartbeat and keep logged-out user Offline',
+        revokedHbLogoutJson?.active === false &&
+          revokedHbForceJson?.active === false &&
+          empStillOfflineRow?.isOnline === false
+      );
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

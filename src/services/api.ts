@@ -28,6 +28,7 @@ import {
   SeatingBuilding,
   SeatingFloor,
   SeatingFloorTemplate,
+  LiveUsersMonitorResponse,
 } from '../types';
 
 function getSessionToken(): string {
@@ -121,6 +122,18 @@ export const api = {
       } catch {}
     }
     return { success: true };
+  },
+
+  async sendHeartbeat(): Promise<{ ok: boolean; active: boolean; sessionToken?: string; serverTime: string }> {
+    const data = await request<{ ok: boolean; active: boolean; sessionToken?: string; serverTime: string }>('/api/auth/heartbeat', {
+      method: 'POST',
+    });
+    if (data?.sessionToken) {
+      try {
+        localStorage.setItem('it_helpdesk_session_token', data.sessionToken);
+      } catch {}
+    }
+    return data;
   },
 
   async switchUser(userId: string): Promise<{ user: User; organization: Organization; sessionToken?: string }> {
@@ -757,6 +770,16 @@ export const api = {
     databaseSizeKb: number;
   }> {
     return request('/api/superadmin/stats');
+  },
+
+  async getSuperadminLiveUsers(): Promise<LiveUsersMonitorResponse> {
+    return request('/api/superadmin/live-users');
+  },
+
+  async forceLogoutUser(userId: string): Promise<{ success: boolean; userId: string; terminatedSessions: number; offlineSince: string }> {
+    return request(`/api/superadmin/live-users/${encodeURIComponent(userId)}/force-logout`, {
+      method: 'POST',
+    });
   },
 
   async getAuditLogs(): Promise<AuditLog[]> {

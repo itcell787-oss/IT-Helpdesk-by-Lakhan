@@ -19,6 +19,7 @@ import {
   ChevronRight,
   ExternalLink,
   LayoutGrid,
+  Radio,
 } from 'lucide-react';
 import { UserRole, AdminPrivileges } from '../types';
 
@@ -37,6 +38,7 @@ interface SidebarProps {
     overdue: number;
     pendingApprovals: number;
   };
+  liveOnlineCount?: number;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -47,6 +49,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   collapsed,
   onToggleCollapse,
   ticketCounts,
+  liveOnlineCount,
 }) => {
   const isRequester = userRole === 'requester';
 
@@ -251,6 +254,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
           )}
           <div className="space-y-1.5">
             {navItem('settings', 'Helpdesk Settings', <Settings className="w-4 h-4" />)}
+            {userRole === 'superadmin' &&
+              navItem(
+                'superadmin-live-users',
+                'Live Users',
+                <Radio className="w-4 h-4" />,
+                liveOnlineCount,
+                'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800/50'
+              )}
             {userRole === 'superadmin' && navItem('superadmin-attendance', 'Tech Attendance & OT', <Clock className="w-4 h-4" />)}
             {userRole === 'superadmin' && navItem('superadmin', 'Superadmin Console', <ShieldCheck className="w-4 h-4" />)}
             {navItem('portal', 'End-User Portal', <ExternalLink className="w-4 h-4" />)}

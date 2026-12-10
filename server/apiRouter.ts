@@ -191,14 +191,126 @@ export interface ActiveSession {
 
 export const activeSessions = new Map<string, ActiveSession>();
 
+const ONLINE_IDLE_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes without activity = offline
+const lastSeenPersistTracker = new Map<string, number>();
+const revokedSessionTokens = new Set<string>();
+
+function ensureActiveSession(req: Request, user: User): ActiveSession | null {
+  const rawToken = ((req.headers['x-session-token'] as string) || (req.query.sessionToken as string) || '').trim();
+  if (rawToken && revokedSessionTokens.has(rawToken)) {
+    return null;
+  }
+
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+
+  if (rawToken && activeSessions.has(rawToken)) {
+    const existing = activeSessions.get(rawToken)!;
+    if (existing.userId === user.id) {
+      existing.lastActive = nowIso;
+      if (req.ip) existing.ip = req.ip;
+      if (!existing.userAgent && req.headers['user-agent']) {
+        existing.userAgent = req.headers['user-agent'] as string;
+      }
+      const lastPersist = lastSeenPersistTracker.get(user.id) || 0;
+      if (nowMs - lastPersist >= 60_000) {
+        lastSeenPersistTracker.set(user.id, nowMs);
+        persistUserPresenceTimestamps(user.id, { lastSeenAt: nowIso });
+      }
+      return existing;
+    }
+  }
+
+  // Re-hydrate active session (e.g., after server restart while user tab remained signed in)
+  // Reuse any existing live session for the same user if no token was provided
+  if (!rawToken) {
+    for (const sess of activeSessions.values()) {
+      if (sess.userId === user.id) {
+        sess.lastActive = nowIso;
+        if (req.ip) sess.ip = req.ip;
+        if (!sess.userAgent && req.headers['user-agent']) {
+          sess.userAgent = req.headers['user-agent'] as string;
+        }
+        return sess;
+      }
+    }
+  }
+
+  const token = rawToken || `sess_${nowMs}_${Math.random().toString(36).substring(2, 10)}`;
+  const createdSession: ActiveSession = {
+    token,
+    userId: user.id,
+    ip: req.ip,
+    userAgent: req.headers['user-agent'] as string,
+    createdAt: user.lastLoginAt || nowIso,
+    lastActive: nowIso,
+  };
+  activeSessions.set(token, createdSession);
+  lastSeenPersistTracker.set(user.id, nowMs);
+  persistUserPresenceTimestamps(user.id, {
+    lastLoginAt: user.lastLoginAt || nowIso,
+    lastSeenAt: nowIso,
+  });
+  return createdSession;
+}
+
+function persistUserPresenceTimestamps(
+  userId: string,
+  fields: { lastLoginAt?: string; lastSeenAt?: string; lastLogoutAt?: string }
+) {
+  const users = db.get('users') || [];
+  const idx = users.findIndex((u) => u.id === userId);
+  if (idx === -1) return;
+  const target = users[idx];
+  const updated: User = {
+    ...target,
+    ...(fields.lastLoginAt !== undefined ? { lastLoginAt: fields.lastLoginAt } : {}),
+    ...(fields.lastSeenAt !== undefined ? { lastSeenAt: fields.lastSeenAt } : {}),
+    ...(fields.lastLogoutAt !== undefined ? { lastLogoutAt: fields.lastLogoutAt } : {}),
+  };
+  users[idx] = updated;
+  db.set('users', users);
+}
+
+function parseDeviceLabel(userAgent?: string): string | null {
+  if (!userAgent || typeof userAgent !== 'string') return null;
+  const ua = userAgent.toLowerCase();
+  let browser = 'Web Browser';
+  if (ua.includes('edg/')) browser = 'Edge';
+  else if (ua.includes('opr/') || ua.includes('opera')) browser = 'Opera';
+  else if (ua.includes('chrome/') && !ua.includes('edg/')) browser = 'Chrome';
+  else if (ua.includes('firefox/')) browser = 'Firefox';
+  else if (ua.includes('safari/') && !ua.includes('chrome/')) browser = 'Safari';
+  else if (ua.includes('node') || ua.includes('undici')) browser = 'API Client';
+
+  let os = '';
+  if (ua.includes('windows')) os = 'Windows';
+  else if (ua.includes('mac os') || ua.includes('macintosh')) os = 'macOS';
+  else if (ua.includes('android')) os = 'Android';
+  else if (ua.includes('iphone') || ua.includes('ipad')) os = 'iOS';
+  else if (ua.includes('linux')) os = 'Linux';
+
+  return os ? `${browser} · ${os}` : browser;
+}
+
 // Helper to retrieve the current session user for this specific request / client device
 export function getOptionalActor(req: Request): User | null {
   const token = (req.headers['x-session-token'] as string) || (req.query.sessionToken as string);
+  if (token && revokedSessionTokens.has(token)) {
+    return null;
+  }
   const users = db.get('users');
 
   if (token && activeSessions.has(token)) {
     const session = activeSessions.get(token)!;
-    session.lastActive = new Date().toISOString();
+    const nowIso = new Date().toISOString();
+    session.lastActive = nowIso;
+    const nowMs = Date.now();
+    const lastPersist = lastSeenPersistTracker.get(session.userId) || 0;
+    if (nowMs - lastPersist >= 60_000) {
+      lastSeenPersistTracker.set(session.userId, nowMs);
+      persistUserPresenceTimestamps(session.userId, { lastSeenAt: nowIso });
+    }
     const user = users.find(u => u.id === session.userId);
     if (user) return user;
   }
@@ -422,14 +534,22 @@ apiRouter.get('/system/status', (req: Request, res: Response) => {
 // Session & Auth (Isolated Per Client PC / Browser)
 // -------------------------------------------------------------
 apiRouter.get('/session', (req: Request, res: Response) => {
-  let currentUser = getOptionalActor(req);
+  const currentUser = getOptionalActor(req);
   const users = db.get('users');
   const organizations = db.get('organizations');
   let token = (req.headers['x-session-token'] as string) || (req.query.sessionToken as string) || null;
 
+  // Re-hydrate in-memory active session when an authenticated browser restores after server restart
+  if (currentUser) {
+    const liveSession = ensureActiveSession(req, currentUser);
+    if (liveSession) {
+      token = liveSession.token;
+    }
+  }
+
   // By default, if no active session exists (unauthenticated guest or signed out), return user: null
   // Guest Portal is the default homepage
-  let currentOrg = (currentUser && organizations.find(o => o.id === currentUser.organizationId)) || organizations[0];
+  const currentOrg = (currentUser && organizations.find(o => o.id === currentUser.organizationId)) || organizations[0];
 
   res.json({
     user: currentUser,
@@ -503,15 +623,22 @@ apiRouter.post('/auth/login', (req: Request, res: Response) => {
   }
 
   // Generate isolated session token for this PC / browser instance
+  const nowIso = new Date().toISOString();
   const sessionToken = `sess_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
   activeSessions.set(sessionToken, {
     token: sessionToken,
     userId: user.id,
     ip: req.ip,
     userAgent: req.headers['user-agent'] as string,
-    createdAt: new Date().toISOString(),
-    lastActive: new Date().toISOString(),
+    createdAt: nowIso,
+    lastActive: nowIso,
   });
+
+  // Persist last login & last seen timestamps for Super Admin Live Users Monitor
+  user.lastLoginAt = nowIso;
+  user.lastSeenAt = nowIso;
+  lastSeenPersistTracker.set(user.id, Date.now());
+  db.set('users', users);
 
   logAudit(user, 'auth.login', 'auth', user.id, `User ${user.name} logged in via ${portalType || 'web'} portal (Session: ${sessionToken.slice(0, 10)}...)`);
 
@@ -531,10 +658,47 @@ apiRouter.post('/auth/login', (req: Request, res: Response) => {
 
 apiRouter.post('/auth/logout', (req: Request, res: Response) => {
   const token = (req.headers['x-session-token'] as string) || (req.query.sessionToken as string);
-  if (token && activeSessions.has(token)) {
-    activeSessions.delete(token);
+  const nowIso = new Date().toISOString();
+  let loggedOutUserId: string | null = null;
+  if (token) {
+    revokedSessionTokens.add(token);
+    if (activeSessions.has(token)) {
+      const session = activeSessions.get(token)!;
+      loggedOutUserId = session.userId;
+      activeSessions.delete(token);
+    }
+  }
+  if (!loggedOutUserId && typeof req.headers['x-user-id'] === 'string' && req.headers['x-user-id'].trim()) {
+    loggedOutUserId = req.headers['x-user-id'].trim();
+  }
+  if (loggedOutUserId) {
+    // Check if the user has any other remaining active sessions before stamping offline
+    const hasOtherActive = Array.from(activeSessions.values()).some((s) => s.userId === loggedOutUserId);
+    if (!hasOtherActive) {
+      persistUserPresenceTimestamps(loggedOutUserId, { lastLogoutAt: nowIso, lastSeenAt: nowIso });
+    }
+    const loggedOutUser = (db.get('users') || []).find((u) => u.id === loggedOutUserId);
+    if (loggedOutUser) {
+      logAudit(loggedOutUser, 'auth.logout', 'auth', loggedOutUser.id, `User ${loggedOutUser.name} signed out`);
+    }
   }
   res.json({ success: true, message: 'Logged out successfully' });
+});
+
+apiRouter.post('/auth/heartbeat', (req: Request, res: Response) => {
+  const token = ((req.headers['x-session-token'] as string) || (req.query.sessionToken as string) || '').trim();
+  const nowIso = new Date().toISOString();
+  if (token && revokedSessionTokens.has(token)) {
+    return res.json({ ok: true, active: false, revoked: true, serverTime: nowIso });
+  }
+  const actor = getOptionalActor(req);
+  if (actor) {
+    const liveSession = ensureActiveSession(req, actor);
+    if (liveSession) {
+      return res.json({ ok: true, active: true, sessionToken: liveSession.token, serverTime: nowIso });
+    }
+  }
+  res.json({ ok: true, active: false, serverTime: nowIso });
 });
 
 apiRouter.post('/auth/set-password-psk', (req: Request, res: Response) => {
@@ -563,7 +727,10 @@ apiRouter.post('/auth/set-password-psk', (req: Request, res: Response) => {
     return res.status(404).json({ error: 'User account not found for the given ID or Email address.' });
   }
 
+  const pskNowIso = new Date().toISOString();
   user.password = newPassword.trim();
+  user.lastLoginAt = pskNowIso;
+  user.lastSeenAt = pskNowIso;
   db.set('users', users);
 
   const sessionToken = `sess_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
@@ -572,8 +739,8 @@ apiRouter.post('/auth/set-password-psk', (req: Request, res: Response) => {
     userId: user.id,
     ip: req.ip,
     userAgent: req.headers['user-agent'] as string,
-    createdAt: new Date().toISOString(),
-    lastActive: new Date().toISOString(),
+    createdAt: pskNowIso,
+    lastActive: pskNowIso,
   });
 
   logAudit(user, 'auth.password_set_psk', 'auth', user.id, `User ${user.name} configured/activated password via Pre-Shared Key`);
@@ -596,15 +763,34 @@ apiRouter.post('/session/switch', (req: Request, res: Response) => {
     return res.status(404).json({ error: 'User not found' });
   }
 
-  const token = (req.headers['x-session-token'] as string) || `sess_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
+  const switchNowIso = new Date().toISOString();
+  const existingToken = req.headers['x-session-token'] as string | undefined;
+  const prevSession = existingToken ? activeSessions.get(existingToken) : undefined;
+  if (prevSession && prevSession.userId !== user.id) {
+    const otherActiveForPrev = Array.from(activeSessions.values()).some(
+      (s) => s.userId === prevSession.userId && s.token !== existingToken
+    );
+    if (!otherActiveForPrev) {
+      const prevUser = users.find((u) => u.id === prevSession.userId);
+      if (prevUser) {
+        prevUser.lastLogoutAt = switchNowIso;
+        prevUser.lastSeenAt = switchNowIso;
+      }
+    }
+  }
+
+  const token = existingToken || `sess_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
   activeSessions.set(token, {
     token,
     userId: user.id,
     ip: req.ip,
     userAgent: req.headers['user-agent'] as string,
-    createdAt: new Date().toISOString(),
-    lastActive: new Date().toISOString(),
+    createdAt: switchNowIso,
+    lastActive: switchNowIso,
   });
+  user.lastLoginAt = switchNowIso;
+  user.lastSeenAt = switchNowIso;
+  db.set('users', users);
 
   logAudit(user, 'auth.switch_user', 'auth', user.id, `Session switched to ${user.name} (${user.role})`);
 
@@ -1415,12 +1601,14 @@ apiRouter.post('/auth/register', (req: Request, res: Response) => {
     managerId: resolvedManagerId,
     status: 'active',
     password: password ? password.trim() : undefined,
+    lastLoginAt: new Date().toISOString(),
+    lastSeenAt: new Date().toISOString(),
     createdAt: new Date().toISOString(),
   };
 
   db.set('users', [...users, newUser]);
 
-  const nowIso = new Date().toISOString();
+  const nowIso = newUser.lastLoginAt!;
   const sessionToken = `sess-${Date.now()}-${Math.random().toString(36).substring(2, 10)}`;
   activeSessions.set(sessionToken, {
     token: sessionToken,
@@ -3261,6 +3449,13 @@ apiRouter.post('/assets', (req: Request, res: Response) => {
     lifecycleStatus = lifecycleStatus || 'in_stock';
   }
 
+  // Compulsory user assignment when Lifecycle Status is "In Service"
+  if (lifecycleStatus === 'in_service' && !assignedUserId && !assignedUserName) {
+    return res.status(400).json({
+      error: 'Assigned user is required when asset lifecycle status is set to In Service.',
+    });
+  }
+
   // Requester cannot set cost, by default set to Pending
   let purchaseCost = req.body.purchaseCost;
   let costStatus = req.body.costStatus;
@@ -3330,29 +3525,82 @@ apiRouter.patch('/assets/:id', (req: Request, res: Response) => {
   }
 
   let updates = { ...req.body };
+  const existingAsset = assets[idx];
+
+  // Normalize explicit null / empty string clearing for assigned user fields
+  const hasAssignedIdField =
+    Object.prototype.hasOwnProperty.call(updates, 'assignedUserId') ||
+    Object.prototype.hasOwnProperty.call(updates, 'assignedToUserId');
+  const rawAssignedId = updates.assignedUserId !== undefined ? updates.assignedUserId : updates.assignedToUserId;
+  const normalizedAssignedId =
+    typeof rawAssignedId === 'string' && rawAssignedId.trim() ? rawAssignedId.trim() : undefined;
 
   // If newly assigned to a user from admin side or user side, mark status as in_service if not explicitly set
-  const newAssignedUserId = updates.assignedUserId !== undefined ? updates.assignedUserId : updates.assignedToUserId;
-  if (newAssignedUserId && !updates.lifecycleStatus) {
+  if (normalizedAssignedId && !updates.lifecycleStatus) {
     updates.lifecycleStatus = 'in_service';
-  } else if (newAssignedUserId === null || newAssignedUserId === '') {
+  } else if (hasAssignedIdField && !normalizedAssignedId) {
+    updates.assignedUserId = undefined;
+    updates.assignedUserName = undefined;
+    updates.assignedToUserId = undefined;
+    updates.assignedToUserName = undefined;
     if (!updates.lifecycleStatus) {
       updates.lifecycleStatus = 'in_stock';
     }
   }
 
-  // Keep aliases in sync
-  if (updates.assignedUserId !== undefined) {
-    updates.assignedToUserId = updates.assignedUserId;
+  // Moving asset back to In Stock (Pool) or Retired automatically clears user assignment unless explicitly reassigned
+  if (
+    (updates.lifecycleStatus === 'in_stock' || updates.lifecycleStatus === 'retired') &&
+    !normalizedAssignedId
+  ) {
+    updates.assignedUserId = undefined;
+    updates.assignedUserName = undefined;
+    updates.assignedToUserId = undefined;
+    updates.assignedToUserName = undefined;
   }
-  if (updates.assignedUserName !== undefined) {
-    updates.assignedToUserName = updates.assignedUserName;
+
+  // Resolve assigned user name & seating desk if assignedUserId is provided
+  if (normalizedAssignedId) {
+    const usersList = db.get('users') || [];
+    const matchedAssignee = usersList.find((u: any) => u.id === normalizedAssignedId);
+    updates.assignedUserId = normalizedAssignedId;
+    updates.assignedToUserId = normalizedAssignedId;
+    if (matchedAssignee) {
+      updates.assignedUserName = updates.assignedUserName || matchedAssignee.name;
+      updates.assignedToUserName = updates.assignedUserName;
+    }
+    const deskMap = buildUserSeatingDeskMap();
+    const mappedDesk = deskMap.get(normalizedAssignedId);
+    if (mappedDesk && (!updates.locationDesk || updates.locationDesk === 'Assigned Desk')) {
+      updates.locationDesk = mappedDesk;
+    }
+  } else if (updates.assignedUserName !== undefined) {
+    updates.assignedToUserName = updates.assignedUserName || undefined;
+    if (!updates.assignedUserName) {
+      updates.assignedUserName = undefined;
+    }
   }
+
+  // Compute resulting status & assignee to enforce compulsory user selection for "In Service"
+  const resultingStatus = updates.lifecycleStatus || existingAsset.lifecycleStatus;
+  const resultingAssignedUserId = Object.prototype.hasOwnProperty.call(updates, 'assignedUserId')
+    ? updates.assignedUserId
+    : existingAsset.assignedUserId || (existingAsset as any).assignedToUserId;
+  const resultingAssignedUserName = Object.prototype.hasOwnProperty.call(updates, 'assignedUserName')
+    ? updates.assignedUserName
+    : existingAsset.assignedUserName || (existingAsset as any).assignedToUserName;
+
+  if (resultingStatus === 'in_service' && !resultingAssignedUserId && !resultingAssignedUserName) {
+    return res.status(400).json({
+      error: 'Assigned user is required when asset lifecycle status is set to In Service.',
+    });
+  }
+
   if (updates.lifecycleStatus) {
     updates.status = updates.lifecycleStatus;
   }
 
-  assets[idx] = { ...assets[idx], ...updates };
+  assets[idx] = { ...existingAsset, ...updates };
   db.set('assets', assets);
   logAudit(actor, 'asset.updated', 'asset', id, `Updated asset ${assets[idx].name} (${id})`);
   res.json(assets[idx]);
@@ -3391,7 +3639,7 @@ apiRouter.post('/assets/bulk-update-status', (req: Request, res: Response) => {
   if (actor.role === 'manager') {
     return res.status(403).json({ error: 'Access denied: Team managers do not have asset management rights.' });
   }
-  const { assetIds, status } = req.body;
+  const { assetIds, status, assignedUserId, assignedUserName } = req.body;
   if (!Array.isArray(assetIds) || assetIds.length === 0 || !status) {
     return res.status(400).json({ error: 'assetIds array and status are required' });
   }
@@ -3400,31 +3648,70 @@ apiRouter.post('/assets/bulk-update-status', (req: Request, res: Response) => {
     return res.status(403).json({ error: 'Access denied: Requesters cannot update asset inventory.' });
   }
 
+  const validStatus: Asset['lifecycleStatus'] =
+    status === 'in_stock' || status === 'available'
+      ? 'in_stock'
+      : status === 'in_repair' || status === 'maintenance'
+      ? 'in_repair'
+      : status === 'retired' || status === 'decommissioned'
+      ? 'retired'
+      : 'in_service';
+
   const assets = db.get('assets') || [];
+  const usersList = db.get('users') || [];
+  const resolvedUser =
+    typeof assignedUserId === 'string' && assignedUserId.trim()
+      ? usersList.find((u: any) => u.id === assignedUserId.trim())
+      : null;
+  const resolvedUserId = resolvedUser?.id || (typeof assignedUserId === 'string' && assignedUserId.trim() ? assignedUserId.trim() : undefined);
+  const resolvedUserName = resolvedUser?.name || (typeof assignedUserName === 'string' && assignedUserName.trim() ? assignedUserName.trim() : undefined);
+
+  // Validate compulsory assigned user when setting status to In Service
+  if (validStatus === 'in_service') {
+    const missingUserAsset = assets.find(
+      (a) =>
+        assetIds.includes(a.id) &&
+        !resolvedUserId &&
+        !resolvedUserName &&
+        !a.assignedUserId &&
+        !a.assignedUserName
+    );
+    if (missingUserAsset) {
+      return res.status(400).json({
+        error: 'Assigned user is required when setting asset status to In Service.',
+      });
+    }
+  }
+
+  const deskMap = resolvedUserId ? buildUserSeatingDeskMap() : null;
+  const mappedDesk = resolvedUserId && deskMap ? deskMap.get(resolvedUserId) : undefined;
   let updatedCount = 0;
 
   for (const a of assets) {
     if (assetIds.includes(a.id)) {
-      const validStatus: Asset['lifecycleStatus'] =
-        status === 'in_stock' || status === 'available'
-          ? 'in_stock'
-          : status === 'in_repair' || status === 'maintenance'
-          ? 'in_repair'
-          : status === 'retired' || status === 'decommissioned'
-          ? 'retired'
-          : 'in_service';
       a.lifecycleStatus = validStatus;
+      (a as any).status = validStatus;
       if (validStatus === 'in_stock' || validStatus === 'retired') {
         a.assignedUserId = undefined;
         a.assignedUserName = undefined;
+        (a as any).assignedToUserId = undefined;
+        (a as any).assignedToUserName = undefined;
+      } else if (validStatus === 'in_service' && (resolvedUserId || resolvedUserName)) {
+        a.assignedUserId = resolvedUserId;
+        a.assignedUserName = resolvedUserName;
+        (a as any).assignedToUserId = resolvedUserId;
+        (a as any).assignedToUserName = resolvedUserName;
+        if (mappedDesk) {
+          a.locationDesk = mappedDesk;
+        }
       }
       updatedCount++;
     }
   }
 
   db.set('assets', assets);
-  logAudit(actor, 'asset.bulk_status_update', 'asset', 'multiple', `Updated status to "${status}" on ${updatedCount} assets`);
-  res.json({ success: true, updatedCount, status });
+  logAudit(actor, 'asset.bulk_status_update', 'asset', 'multiple', `Updated status to "${validStatus}" on ${updatedCount} assets`);
+  res.json({ success: true, updatedCount, status: validStatus });
 });
 
 apiRouter.post('/assets/bulk-delete', (req: Request, res: Response) => {
@@ -5662,6 +5949,226 @@ apiRouter.get('/superadmin/stats', (req: Request, res: Response) => {
     nodeVersion: process.version,
     platform: `${process.platform === 'linux' ? 'Linux Server' : process.platform === 'darwin' ? 'macOS Server' : 'Windows Server'} (${process.arch === 'x64' ? 'x86_64' : process.arch})`,
     activeSessionsCount: activeSessions.size,
+  });
+});
+
+// Super Admin Exclusive: Live Users Activity & Presence Monitor
+apiRouter.get('/superadmin/live-users', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin') {
+    return res.status(403).json({ error: 'Access denied: Live Users Monitor is restricted to Super Administrators.' });
+  }
+
+  // Ensure the actively viewing Super Admin is always tracked as live online
+  ensureActiveSession(req, actor);
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const users = db.get('users') || [];
+  const orgs = db.get('organizations') || [];
+  const auditLogs = db.get('auditLogs') || [];
+  const deskMap = buildUserSeatingDeskMap();
+
+  const orgNameMap = new Map<string, string>(orgs.map((o) => [o.id, o.name]));
+
+  // Build historical last-login & last-logout lookup from audit logs as fallback for accounts logged in before presence persistence
+  const auditLastLoginMap = new Map<string, string>();
+  const auditLastLogoutMap = new Map<string, string>();
+  for (const log of auditLogs) {
+    if (!log.actorId || !log.timestamp) continue;
+    if (log.action === 'auth.login' || log.action === 'auth.switch_user' || log.action === 'auth.password_set_psk') {
+      const prev = auditLastLoginMap.get(log.actorId);
+      if (!prev || log.timestamp > prev) {
+        auditLastLoginMap.set(log.actorId, log.timestamp);
+      }
+    } else if (log.action === 'auth.logout') {
+      const prev = auditLastLogoutMap.get(log.actorId);
+      if (!prev || log.timestamp > prev) {
+        auditLastLogoutMap.set(log.actorId, log.timestamp);
+      }
+    }
+  }
+
+  // Group in-memory sessions by userId and separate live vs stale sessions
+  const liveSessionsByUser = new Map<string, ActiveSession[]>();
+  const staleLastActiveByUser = new Map<string, string>();
+  let totalLiveSessions = 0;
+
+  for (const session of activeSessions.values()) {
+    const lastActiveMs = Date.parse(session.lastActive || session.createdAt);
+    const isFresh = Number.isFinite(lastActiveMs) && nowMs - lastActiveMs <= ONLINE_IDLE_THRESHOLD_MS;
+    if (isFresh) {
+      totalLiveSessions++;
+      const list = liveSessionsByUser.get(session.userId) || [];
+      list.push(session);
+      liveSessionsByUser.set(session.userId, list);
+    } else if (session.lastActive) {
+      const prev = staleLastActiveByUser.get(session.userId);
+      if (!prev || session.lastActive > prev) {
+        staleLastActiveByUser.set(session.userId, session.lastActive);
+      }
+    }
+  }
+
+  const pickLatestIso = (...candidates: Array<string | undefined | null>): string | null => {
+    let best: string | null = null;
+    let bestMs = -Infinity;
+    for (const c of candidates) {
+      if (!c) continue;
+      const ms = Date.parse(c);
+      if (Number.isFinite(ms) && ms > bestMs) {
+        bestMs = ms;
+        best = c;
+      }
+    }
+    return best;
+  };
+
+  let onlineCount = 0;
+  let offlineCount = 0;
+  let neverLoggedInCount = 0;
+
+  const presenceList = users.map((u) => {
+    const userLiveSessions = liveSessionsByUser.get(u.id) || [];
+    userLiveSessions.sort((a, b) => Date.parse(b.lastActive) - Date.parse(a.lastActive));
+    const primarySession = userLiveSessions[0] || null;
+    const isOnline = userLiveSessions.length > 0;
+
+    const latestSessionCreatedAt = userLiveSessions.reduce<string | null>(
+      (acc, s) => pickLatestIso(acc, s.createdAt),
+      null
+    );
+    const lastLoginAt = pickLatestIso(u.lastLoginAt, latestSessionCreatedAt, auditLastLoginMap.get(u.id));
+    const lastActiveAt = pickLatestIso(
+      primarySession?.lastActive,
+      staleLastActiveByUser.get(u.id),
+      u.lastSeenAt,
+      u.lastLogoutAt,
+      auditLastLogoutMap.get(u.id),
+      lastLoginAt
+    );
+
+    let offlineSince: string | null = null;
+    let offlineDurationMs: number | null = null;
+
+    if (isOnline) {
+      onlineCount++;
+    } else {
+      offlineSince = pickLatestIso(
+        u.lastLogoutAt,
+        auditLastLogoutMap.get(u.id),
+        staleLastActiveByUser.get(u.id),
+        u.lastSeenAt,
+        lastLoginAt
+      );
+      if (offlineSince) {
+        offlineCount++;
+        const offMs = Date.parse(offlineSince);
+        offlineDurationMs = Number.isFinite(offMs) ? Math.max(0, nowMs - offMs) : null;
+      } else {
+        neverLoggedInCount++;
+      }
+    }
+
+    return {
+      userId: u.id,
+      name: u.name,
+      email: u.email,
+      employeeCode: u.employeeCode,
+      role: u.role,
+      title: u.title,
+      avatar: u.avatar,
+      organizationId: u.organizationId,
+      organizationName: orgNameMap.get(u.organizationId) || 'Unspecified',
+      department: u.departmentId,
+      team: u.team || u.groupName,
+      assignedDeskNo: deskMap.get(u.id) || u.assignedDeskNo,
+      accountStatus: u.status,
+      isOnline,
+      activeSessionCount: userLiveSessions.length,
+      lastLoginAt,
+      lastActiveAt,
+      offlineSince,
+      offlineDurationMs,
+      sessionStartedAt: primarySession?.createdAt || null,
+      ipAddress: primarySession?.ip || null,
+      deviceLabel: primarySession ? parseDeviceLabel(primarySession.userAgent) : null,
+    };
+  });
+
+  // Sort: Online users first (most recently active), then Offline users (most recently offline), then Never Logged In (alphabetical)
+  presenceList.sort((a, b) => {
+    if (a.isOnline !== b.isOnline) return a.isOnline ? -1 : 1;
+    if (a.isOnline && b.isOnline) {
+      return Date.parse(b.lastActiveAt || '') - Date.parse(a.lastActiveAt || '');
+    }
+    const aHasOff = Boolean(a.offlineSince);
+    const bHasOff = Boolean(b.offlineSince);
+    if (aHasOff !== bHasOff) return aHasOff ? -1 : 1;
+    if (aHasOff && bHasOff) {
+      return Date.parse(b.offlineSince!) - Date.parse(a.offlineSince!);
+    }
+    return a.name.localeCompare(b.name);
+  });
+
+  res.json({
+    serverTime: nowIso,
+    onlineThresholdSeconds: Math.round(ONLINE_IDLE_THRESHOLD_MS / 1000),
+    summary: {
+      totalUsers: users.length,
+      onlineCount,
+      offlineCount,
+      neverLoggedInCount,
+      activeSessionsCount: totalLiveSessions,
+    },
+    users: presenceList,
+  });
+});
+
+// Super Admin Exclusive: Force-logout active sessions for a specific user
+apiRouter.post('/superadmin/live-users/:userId/force-logout', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin') {
+    return res.status(403).json({ error: 'Access denied: Only Super Administrators can terminate user sessions.' });
+  }
+
+  const { userId } = req.params;
+  const users = db.get('users') || [];
+  const targetUser = users.find((u) => u.id === userId);
+  if (!targetUser) {
+    return res.status(404).json({ error: 'User not found.' });
+  }
+
+  let terminatedCount = 0;
+  for (const [token, session] of Array.from(activeSessions.entries())) {
+    if (session.userId === userId) {
+      revokedSessionTokens.add(token);
+      activeSessions.delete(token);
+      terminatedCount++;
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  persistUserPresenceTimestamps(userId, { lastLogoutAt: nowIso, lastSeenAt: nowIso });
+  logAudit(
+    actor,
+    'auth.logout',
+    'auth',
+    userId,
+    `Super Admin ${actor.name} ended ${terminatedCount} active session(s) for ${targetUser.name}`
+  );
+
+  res.json({
+    success: true,
+    userId,
+    terminatedSessions: terminatedCount,
+    offlineSince: nowIso,
   });
 });
 

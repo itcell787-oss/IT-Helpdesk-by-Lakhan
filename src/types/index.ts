@@ -87,7 +87,48 @@ export interface User {
   assignedWorkHoursPerDay?: number; // Custom daily work hours assigned by Super Admin (default 8)
   assignedShiftLabel?: string; // Optional shift schedule note (e.g. "09:00 AM - 06:00 PM")
   attendanceEnabled?: boolean; // Whether user participates in Tech Attendance & Overtime tracking
+  lastLoginAt?: string; // Most recent authenticated login timestamp
+  lastSeenAt?: string; // Most recent heartbeat / API activity timestamp
+  lastLogoutAt?: string; // Most recent explicit logout timestamp
   createdAt: string;
+}
+
+export interface LiveUserPresence {
+  userId: string;
+  name: string;
+  email: string;
+  employeeCode?: string;
+  role: UserRole;
+  title?: string;
+  avatar?: string;
+  organizationId: string;
+  organizationName?: string;
+  department?: string;
+  team?: string;
+  assignedDeskNo?: string;
+  accountStatus: 'active' | 'suspended' | 'invited';
+  isOnline: boolean;
+  activeSessionCount: number;
+  lastLoginAt: string | null;
+  lastActiveAt: string | null;
+  offlineSince: string | null;
+  offlineDurationMs: number | null;
+  sessionStartedAt: string | null;
+  ipAddress: string | null;
+  deviceLabel: string | null;
+}
+
+export interface LiveUsersMonitorResponse {
+  serverTime: string;
+  onlineThresholdSeconds: number;
+  summary: {
+    totalUsers: number;
+    onlineCount: number;
+    offlineCount: number;
+    neverLoggedInCount: number;
+    activeSessionsCount: number;
+  };
+  users: LiveUserPresence[];
 }
 
 export const UNSPECIFIED_ORG_ID = 'org-unspecified';
