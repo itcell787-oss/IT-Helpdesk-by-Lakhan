@@ -58,8 +58,10 @@ import {
 } from '../types';
 import { api } from '../services/api';
 import { SearchableEmployeeSelect } from './SearchableEmployeeSelect';
+import { getBrandTitle, getSafeBrandLogoUrl, getBrandFileSlug } from '../utils/printBranding';
 
 interface SeatingPlanViewProps {
+  organization?: Organization | null;
   organizations: Organization[];
   users: UserType[];
   assets: Asset[];
@@ -322,6 +324,7 @@ function buildDeskRowsClient(prefix: string, rows: number, cols: number, targetS
 }
 
 export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
+  organization,
   organizations,
   users,
   assets,
@@ -1999,11 +2002,13 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
       }
     }
 
+    const primaryBrandOrg = (org?.branding?.productName || org?.branding?.logoUrl) ? org : (organization || organizations[0] || org);
+    const brandSlug = getBrandFileSlug(primaryBrandOrg);
     const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `seating_roster_${activeBuilding.name.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.csv`;
+    a.download = `${brandSlug}_seating_roster_${activeBuilding.name.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -2061,10 +2066,13 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
       }
     }
 
+    const primaryBrandOrg = (org?.branding?.productName || org?.branding?.logoUrl) ? org : (organization || organizations[0] || org);
+    const brandTitle = getBrandTitle(primaryBrandOrg);
+    const brandSlug = getBrandFileSlug(primaryBrandOrg);
     const lines: string[] = [];
     lines.push(
       [
-        'Floor Plan Visual Schema',
+        `${brandTitle} — Floor Plan Visual Schema`,
         `${org?.name || 'Organization'} — ${activeBuilding.name} · ${activeFloor.name}`,
         `Grid: ${boundRows} Rows x ${boundCols} Cols`,
         `Occupied: ${floorStats.occupiedSeats}`,
@@ -2129,7 +2137,7 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `floor_schema_${bSlug}_${fSlug}.csv`;
+    a.download = `${brandSlug}_floor_schema_${bSlug}_${fSlug}.csv`;
     a.click();
     URL.revokeObjectURL(url);
     setFeedback({
@@ -2296,20 +2304,26 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
       </div>`
         : '';
 
+    const primaryBrandOrg = (org?.branding?.productName || org?.branding?.logoUrl) ? org : (organization || organizations[0] || org);
+    const brandTitle = getBrandTitle(primaryBrandOrg);
+    const brandLogoUrl = getSafeBrandLogoUrl(primaryBrandOrg);
     const printedAt = new Date().toLocaleString();
     const html = `<!doctype html>
 <html>
 <head>
   <meta charset="utf-8" />
-  <title>${escapeHtml(activeBuilding.name)} - ${escapeHtml(activeFloor.name)} Floor Schema</title>
+  <title>${escapeHtml(brandTitle)} — ${escapeHtml(activeBuilding.name)} - ${escapeHtml(activeFloor.name)} Floor Schema</title>
   <style>
     @page { size: landscape; margin: 10mm; }
     * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #0f172a; margin: 0; padding: 0; background: #ffffff; }
-    .hdr { display: flex; justify-content: space-between; align-items: flex-end; border-bottom: 2px solid #0f172a; padding-bottom: 8px; margin-bottom: 10px; }
-    .hdr h1 { margin: 0; font-size: 16px; font-weight: 800; }
-    .hdr .meta { font-size: 11px; color: #475569; margin-top: 2px; }
-    .stats { display: flex; gap: 14px; font-size: 11px; font-weight: 600; }
+    .hdr { display: flex; justify-content: space-between; align-items: center; gap: 14px; border-bottom: 2px solid #0f172a; padding-bottom: 8px; margin-bottom: 10px; }
+    .hdr-left { display: flex; align-items: center; gap: 12px; }
+    .hdr-logo { height: 38px; max-width: 150px; object-fit: contain; }
+    .hdr .brand-tag { font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.06em; color: #0284c7; margin-bottom: 2px; }
+    .hdr h1 { margin: 0; font-size: 15px; font-weight: 800; }
+    .hdr .meta { font-size: 10.5px; color: #475569; margin-top: 2px; }
+    .stats { display: flex; gap: 14px; font-size: 11px; font-weight: 600; flex-wrap: wrap; justify-content: flex-end; }
     .stats span strong { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
     table.schema { width: 100%; border-collapse: collapse; table-layout: fixed; }
     table.schema th.rc-hdr { font-size: 8px; font-family: ui-monospace, monospace; color: #64748b; background: #f8fafc; border: 1px solid #cbd5e1; padding: 2px; text-align: center; width: 22px; }
@@ -2332,9 +2346,13 @@ export const SeatingPlanView: React.FC<SeatingPlanViewProps> = ({
 </head>
 <body>
   <div class="hdr">
-    <div>
-      <h1>${escapeHtml(org?.name || 'Organization')} — ${escapeHtml(activeBuilding.name)} · ${escapeHtml(activeFloor.name)}</h1>
-      <div class="meta">Visual Seating &amp; Floor Plan Schema (${boundRows} Rows × ${boundCols} Columns) · Printed ${escapeHtml(printedAt)}</div>
+    <div class="hdr-left">
+      ${brandLogoUrl ? `<img class="hdr-logo" src="${escapeHtml(brandLogoUrl)}" alt="${escapeHtml(brandTitle)}" />` : ''}
+      <div>
+        <div class="brand-tag">${escapeHtml(brandTitle)}</div>
+        <h1>${escapeHtml(org?.name || 'Organization')} — ${escapeHtml(activeBuilding.name)} · ${escapeHtml(activeFloor.name)}</h1>
+        <div class="meta">Visual Seating &amp; Floor Plan Schema (${boundRows} Rows × ${boundCols} Columns) · Printed ${escapeHtml(printedAt)}</div>
+      </div>
     </div>
     <div class="stats">
       <span>Capacity: <strong>${floorStats.capacity}</strong></span>

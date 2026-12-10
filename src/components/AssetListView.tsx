@@ -42,15 +42,24 @@ import {
   Printer,
   MapPin,
 } from 'lucide-react';
-import { Asset, User as UserType, UserRole } from '../types';
+import { Asset, User as UserType, UserRole, Organization } from '../types';
 import { AssetFormModal } from './AssetFormModal';
 import { SearchableEmployeeSelect } from './SearchableEmployeeSelect';
 import { CmdbStatisticsPanel } from './CmdbStatisticsPanel';
 import { TechnicianShiftCard, LiveAttendanceState } from './TechnicianShiftTimer';
+import {
+  getBrandTitle,
+  getSafeBrandLogoUrl,
+  getBrandFileSlug,
+  loadLogoForPdf,
+  drawPdfBrandHeader,
+  drawPdfBrandFooter,
+} from '../utils/printBranding';
 
 interface AssetListViewProps {
   assets: Asset[];
   users: UserType[];
+  organization?: Organization | null;
   currentUser?: UserType | null;
   technicianAttendance?: LiveAttendanceState | null;
   onCreateAsset: (data: Partial<Asset>) => void;
@@ -67,6 +76,7 @@ interface AssetListViewProps {
 export const AssetListView: React.FC<AssetListViewProps> = ({
   assets,
   users,
+  organization,
   currentUser,
   technicianAttendance,
   onCreateAsset,
@@ -79,6 +89,8 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
   allowRequesterAssetSelfService = true,
   onToggleRequesterAssetSelfService,
 }) => {
+  const brandTitle = getBrandTitle(organization);
+  const brandLogoUrl = getSafeBrandLogoUrl(organization);
   const [activeStatusTab, setActiveStatusTab] = useState<'all' | 'active' | 'stock' | 'not_working' | 'scrap'>('all');
 
   // Filters: Search, Field, Category Type, Date, Assignment
@@ -329,7 +341,9 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
 
   const handleExecuteBulkAdd = (e: React.FormEvent) => {
     e.preventDefault();
-    const count = Math.min(Math.max(Number(bulkAddCount) || 1, 1), 50);
+    const count = Math.min(Math.max(Number(bulkAddCount) || 1, 1), 300);
+    const cleanName = bulkAddPrefix.trim();
+    if (!cleanName) return;
     const newAssets: Partial<Asset>[] = [];
 
     const expiryDate = new Date();
@@ -350,7 +364,7 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
 
     for (let i = 1; i <= count; i++) {
       newAssets.push({
-        name: `${bulkAddPrefix} #${i}`,
+        name: cleanName,
         type: bulkAddCategory,
         manufacturer: bulkAddManufacturer,
         model: bulkAddModel,
@@ -447,26 +461,27 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.setAttribute('download', `IT_Hardware_Inventory_${new Date().toISOString().split('T')[0]}.csv`);
+    const brandSlug = getBrandFileSlug(organization);
+    link.setAttribute('download', `${brandSlug}_hardware_inventory_${new Date().toISOString().split('T')[0]}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
   };
 
-  const handleDownloadAssetPdf = () => {
+  const handleDownloadAssetPdf = async () => {
     try {
       const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
       const pageWidth = doc.internal.pageSize.getWidth();
+      const loadedLogo = await loadLogoForPdf(brandLogoUrl);
 
-      // Brand Title Header Banner
-      doc.setFillColor(14, 165, 233); // Cyan
-      doc.rect(0, 0, pageWidth, 22, 'F');
-
-      doc.setTextColor(255, 255, 255);
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(15);
-      doc.text('IT Hardware & Assets CMDB Inventory Report', 14, 14);
+      // Brand Title Header Banner with Page-1 Logo
+      const bannerH = drawPdfBrandHeader(doc, {
+        brandTitle,
+        subtitle: 'IT Hardware & Assets CMDB Inventory Report',
+        logo: loadedLogo,
+        bannerHeight: 24,
+      });
 
       // Metadata
       doc.setTextColor(71, 85, 105);
@@ -475,14 +490,14 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
       doc.text(
         `Generated: ${new Date().toLocaleString()}   |   Status Tab: ${activeStatusTab.toUpperCase()}   |   Showing: ${filteredAssets.length} of ${assets.length} assets`,
         14,
-        30
+        bannerH + 8
       );
 
       doc.setDrawColor(226, 232, 240);
-      doc.line(14, 34, pageWidth - 14, 34);
+      doc.line(14, bannerH + 12, pageWidth - 14, bannerH + 12);
 
       // Header row
-      let startY = 40;
+      let startY = bannerH + 17;
       doc.setFillColor(241, 245, 249);
       doc.rect(14, startY, pageWidth - 28, 7, 'F');
       doc.setTextColor(51, 65, 85);
@@ -502,11 +517,11 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(7);
 
-      const items = filteredAssets.slice(0, 32);
+      const items = filteredAssets;
       items.forEach((a) => {
         if (startY > 185) {
           doc.addPage();
-          startY = 20;
+          startY = 18;
           doc.setFillColor(241, 245, 249);
           doc.rect(14, startY, pageWidth - 28, 7, 'F');
           doc.setTextColor(51, 65, 85);
@@ -538,11 +553,14 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
         startY += 6;
       });
 
-      // Footer
-      doc.setFontSize(7.5);
-      doc.setTextColor(148, 163, 184);
-      doc.text('Lakhan Tech Helpdesk CMDB • Confidential Inventory Audit', 14, 200);
-      doc.save(`it_hardware_inventory_${new Date().toISOString().slice(0, 10)}.pdf`);
+      // Branded Footer on all pages
+      drawPdfBrandFooter(doc, {
+        brandTitle,
+        suffix: 'CMDB • Confidential Inventory Audit',
+        allPages: true,
+      });
+      const brandSlug = getBrandFileSlug(organization);
+      doc.save(`${brandSlug}_hardware_inventory_${new Date().toISOString().slice(0, 10)}.pdf`);
     } catch (err) {
       console.error('Failed to download asset PDF:', err);
     }
@@ -745,12 +763,12 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
 
                 <div>
                   <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1">
-                    Quantity to Add (1 - 50) *
+                    Quantity to Add (1 - 300) *
                   </label>
                   <input
                     type="number"
                     min="1"
-                    max="50"
+                    max="300"
                     required
                     value={bulkAddCount}
                     onChange={(e) => setBulkAddCount(Number(e.target.value))}
@@ -761,18 +779,18 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
 
               <div>
                 <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1">
-                  Asset Name Prefix *
+                  Asset Name *
                 </label>
                 <input
                   type="text"
                   required
                   value={bulkAddPrefix}
                   onChange={(e) => setBulkAddPrefix(e.target.value)}
-                  placeholder="e.g. Dell Latitude 7440"
+                  placeholder="e.g. Email License or Dell Latitude 7440"
                   className="w-full px-3 py-2 text-xs neu-input bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-white/15 rounded-xl text-slate-900 dark:text-slate-100 font-semibold"
                 />
                 <span className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5 block">
-                  Assets will be registered as &ldquo;{bulkAddPrefix} #1&rdquo;, &ldquo;{bulkAddPrefix} #2&rdquo;, etc.
+                  All {Math.min(Math.max(Number(bulkAddCount) || 1, 1), 300)} items will be registered as &ldquo;{bulkAddPrefix.trim() || 'Asset Name'}&rdquo; with unique Asset IDs and Serial Numbers.
                 </span>
               </div>
 
@@ -1351,13 +1369,18 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
 
       {/* Print Only Header for Physical Printouts */}
       <div className="hidden print:block mb-4 p-4 border-b-2 border-slate-900 text-slate-900">
-        <div className="flex justify-between items-center">
-          <div>
-            <h1 className="text-xl font-bold">IT Asset & Hardware CMDB Inventory Report</h1>
-            <p className="text-xs text-slate-600">Printed on {new Date().toLocaleString()} | Filter: {activeStatusTab.toUpperCase()} | Showing {filteredAssets.length} assets</p>
+        <div className="flex justify-between items-center gap-4">
+          <div className="flex items-center gap-3">
+            {brandLogoUrl && (
+              <img src={brandLogoUrl} alt={brandTitle} className="h-10 w-auto max-w-[140px] object-contain" />
+            )}
+            <div>
+              <h1 className="text-xl font-bold">{brandTitle} — IT Asset &amp; Hardware CMDB Inventory Report</h1>
+              <p className="text-xs text-slate-600">Printed on {new Date().toLocaleString()} | Filter: {activeStatusTab.toUpperCase()} | Showing {filteredAssets.length} assets</p>
+            </div>
           </div>
           <div className="text-right text-xs font-mono font-bold">
-            Lakhan Tech Helpdesk
+            {brandTitle}
           </div>
         </div>
       </div>
@@ -1742,7 +1765,9 @@ export const AssetListView: React.FC<AssetListViewProps> = ({
       {showStatsModal && (
         <CmdbStatisticsPanel
           assets={assets}
+          users={users}
           defaultCurrency={defaultCurrency}
+          isCostVisible={isCostVisible}
           onClose={() => setShowStatsModal(false)}
           isModal={true}
         />

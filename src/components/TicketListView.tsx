@@ -39,6 +39,14 @@ import {
 import { Ticket, User as UserType, UserRole, Organization, CustomFieldDefinition, Asset, UNSPECIFIED_ORG_ID, UNSPECIFIED_ORG_NAME } from '../types';
 import { SlaCountdownBadge } from './SlaCountdownBadge';
 import { generateTicketPdf } from '../utils/ticketPdfGenerator';
+import {
+  getBrandTitle,
+  getSafeBrandLogoUrl,
+  getBrandFileSlug,
+  loadLogoForPdf,
+  drawPdfBrandHeader,
+  drawPdfBrandFooter,
+} from '../utils/printBranding';
 
 export type TicketColumnKey = string;
 
@@ -65,6 +73,7 @@ export const AVAILABLE_TICKET_COLUMNS: ColumnDefinition[] = [
 interface TicketListViewProps {
   tickets: Ticket[];
   users: UserType[];
+  organization?: Organization | null;
   organizations?: Organization[];
   customFields?: CustomFieldDefinition[];
   assets?: Asset[];
@@ -90,6 +99,7 @@ interface TicketListViewProps {
 export const TicketListView: React.FC<TicketListViewProps> = ({
   tickets,
   users,
+  organization,
   organizations = [],
   customFields = [],
   assets = [],
@@ -543,7 +553,7 @@ export const TicketListView: React.FC<TicketListViewProps> = ({
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `helpdesk_tickets_${new Date().toISOString().slice(0, 10)}.csv`);
+    link.setAttribute('download', `${getBrandFileSlug(organization)}_tickets_${new Date().toISOString().slice(0, 10)}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -573,19 +583,23 @@ export const TicketListView: React.FC<TicketListViewProps> = ({
     setShowBulkDeleteModal(false);
   };
 
-  const handleDownloadTicketPdf = () => {
+  const primaryBrandingOrg = organization || organizations[0] || null;
+  const brandTitle = getBrandTitle(primaryBrandingOrg);
+  const brandLogoUrl = getSafeBrandLogoUrl(primaryBrandingOrg);
+
+  const handleDownloadTicketPdf = async () => {
     try {
       const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
       const pageWidth = doc.internal.pageSize.getWidth();
+      const loadedLogo = await loadLogoForPdf(brandLogoUrl);
 
-      // Brand Title Header Banner
-      doc.setFillColor(14, 165, 233); // Cyan
-      doc.rect(0, 0, pageWidth, 22, 'F');
-
-      doc.setTextColor(255, 255, 255);
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(15);
-      doc.text('IT Helpdesk - Ticket Management Workspace Report', 14, 14);
+      // Brand Title Header Banner with Page-1 Logo
+      const bannerH = drawPdfBrandHeader(doc, {
+        brandTitle,
+        subtitle: 'Ticket Management Workspace Report',
+        logo: loadedLogo,
+        bannerHeight: 24,
+      });
 
       // Metadata
       doc.setTextColor(71, 85, 105);
@@ -594,13 +608,13 @@ export const TicketListView: React.FC<TicketListViewProps> = ({
       doc.text(
         `Generated: ${new Date().toLocaleString()}   |   Queue: ${activeQueue.toUpperCase()}   |   Showing: ${filteredTickets.length} of ${tickets.length} tickets`,
         14,
-        30
+        bannerH + 8
       );
 
       doc.setDrawColor(226, 232, 240);
-      doc.line(14, 34, pageWidth - 14, 34);
+      doc.line(14, bannerH + 12, pageWidth - 14, bannerH + 12);
 
-      let startY = 40;
+      let startY = bannerH + 17;
       doc.setFillColor(241, 245, 249);
       doc.rect(14, startY, pageWidth - 28, 7, 'F');
       doc.setTextColor(51, 65, 85);
@@ -619,11 +633,11 @@ export const TicketListView: React.FC<TicketListViewProps> = ({
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(7);
 
-      const items = filteredTickets.slice(0, 32);
+      const items = filteredTickets;
       items.forEach((t) => {
         if (startY > 185) {
           doc.addPage();
-          startY = 20;
+          startY = 18;
           doc.setFillColor(241, 245, 249);
           doc.rect(14, startY, pageWidth - 28, 7, 'F');
           doc.setTextColor(51, 65, 85);
@@ -653,10 +667,13 @@ export const TicketListView: React.FC<TicketListViewProps> = ({
         startY += 6;
       });
 
-      doc.setFontSize(7.5);
-      doc.setTextColor(148, 163, 184);
-      doc.text('Lakhan Tech Helpdesk ITSM • Confidential Support Record', 14, 200);
-      doc.save(`helpdesk_tickets_${new Date().toISOString().slice(0, 10)}.pdf`);
+      drawPdfBrandFooter(doc, {
+        brandTitle,
+        suffix: 'ITSM • Confidential Support Record',
+        allPages: true,
+      });
+      const brandSlug = getBrandFileSlug(primaryBrandingOrg);
+      doc.save(`${brandSlug}_tickets_${new Date().toISOString().slice(0, 10)}.pdf`);
 
       try {
         window.print();
@@ -673,10 +690,13 @@ export const TicketListView: React.FC<TicketListViewProps> = ({
     const resolvedOrgName = isUnspecified
       ? UNSPECIFIED_ORG_NAME
       : ticket.organizationName || organizations?.find((o) => o.id === ticket.organizationId)?.name || UNSPECIFIED_ORG_NAME;
-    generateTicketPdf({
+    void generateTicketPdf({
       ticket,
       users,
+      organization: primaryBrandingOrg,
       organizationName: resolvedOrgName,
+      brandTitle,
+      logoUrl: brandLogoUrl,
       triggerBrowserPrint: true,
     });
   };
@@ -1312,13 +1332,18 @@ export const TicketListView: React.FC<TicketListViewProps> = ({
 
       {/* Print Only Header for Physical Printouts */}
       <div className="hidden print:block mb-4 p-4 border-b-2 border-slate-900 text-slate-900">
-        <div className="flex justify-between items-center">
-          <div>
-            <h1 className="text-xl font-bold">IT Service Desk — Tickets Inventory Report</h1>
-            <p className="text-xs text-slate-600">Printed on {new Date().toLocaleString()} | Queue: {activeQueue.toUpperCase()} | Showing {filteredTickets.length} tickets</p>
+        <div className="flex justify-between items-center gap-4">
+          <div className="flex items-center gap-3">
+            {brandLogoUrl && (
+              <img src={brandLogoUrl} alt={brandTitle} className="h-10 w-auto max-w-[140px] object-contain" />
+            )}
+            <div>
+              <h1 className="text-xl font-bold">{brandTitle} — Tickets Inventory Report</h1>
+              <p className="text-xs text-slate-600">Printed on {new Date().toLocaleString()} | Queue: {activeQueue.toUpperCase()} | Showing {filteredTickets.length} tickets</p>
+            </div>
           </div>
           <div className="text-right text-xs font-mono font-bold">
-            Lakhan Tech Helpdesk
+            {brandTitle}
           </div>
         </div>
       </div>

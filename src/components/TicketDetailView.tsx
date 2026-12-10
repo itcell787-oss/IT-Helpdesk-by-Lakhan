@@ -61,6 +61,7 @@ interface TicketDetailViewProps {
   workLogs: WorkLog[];
   auditLogs: AuditLog[];
   users: UserType[];
+  organization?: Organization | null;
   organizations?: Organization[];
   customFields?: CustomFieldDefinition[];
   assets?: Asset[];
@@ -84,6 +85,7 @@ export const TicketDetailView: React.FC<TicketDetailViewProps> = ({
   tasks,
   workLogs,
   users,
+  organization,
   organizations = [],
   customFields = [],
   assets = [],
@@ -186,15 +188,17 @@ export const TicketDetailView: React.FC<TicketDetailViewProps> = ({
       ? UNSPECIFIED_ORG_NAME
       : ticket.organizationName || organizations.find((o) => o.id === ticket.organizationId)?.name || UNSPECIFIED_ORG_NAME;
 
-  const handlePrintTicket = () => {
+  const handlePrintTicket = async () => {
     setIsPrinting(true);
     try {
-      const res = generateTicketPdf({
+      const brandingOrg = organization || organizations[0] || null;
+      const res = await generateTicketPdf({
         ticket,
         comments,
         tasks,
         workLogs,
         users,
+        organization: brandingOrg,
         organizationName: resolvedTicketOrgName,
         triggerBrowserPrint: true,
       });

@@ -16,7 +16,15 @@ import {
   FileText,
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
-import { Ticket, User } from '../types';
+import { Ticket, User, Organization } from '../types';
+import {
+  getBrandTitle,
+  getSafeBrandLogoUrl,
+  getBrandFileSlug,
+  loadLogoForPdf,
+  drawPdfBrandHeader,
+  drawPdfBrandFooter,
+} from '../utils/printBranding';
 
 interface ReportsViewProps {
   metrics: {
@@ -36,9 +44,12 @@ interface ReportsViewProps {
   };
   tickets: Ticket[];
   users?: User[];
+  organization?: Organization | null;
 }
 
-export const ReportsView: React.FC<ReportsViewProps> = ({ metrics: initialMetrics, tickets, users = [] }) => {
+export const ReportsView: React.FC<ReportsViewProps> = ({ metrics: initialMetrics, tickets, users = [], organization }) => {
+  const brandTitle = getBrandTitle(organization);
+  const brandLogoUrl = getSafeBrandLogoUrl(organization);
   // Date Range Filter State
   const [dateFilter, setDateFilter] = useState<'all_time' | 'last_month' | 'this_month' | 'last_7_days' | 'custom'>('all_time');
   const [customStartDate, setCustomStartDate] = useState('');
@@ -242,7 +253,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ metrics: initialMetric
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `agent_resolution_status_${dateFilter}_${new Date().toISOString().slice(0, 10)}.csv`);
+    link.setAttribute('download', `${getBrandFileSlug(organization)}_agent_resolution_${dateFilter}_${new Date().toISOString().slice(0, 10)}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -265,36 +276,36 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ metrics: initialMetric
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `itsm_sla_report_${dateFilter}_${new Date().toISOString().slice(0, 10)}.csv`);
+    link.setAttribute('download', `${getBrandFileSlug(organization)}_sla_report_${dateFilter}_${new Date().toISOString().slice(0, 10)}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
   };
 
   // Direct Reliable jsPDF Document Generation & Download
-  const handleDownloadPdf = () => {
+  const handleDownloadPdf = async () => {
     try {
       const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
       const pageWidth = doc.internal.pageSize.getWidth();
+      const loadedLogo = await loadLogoForPdf(brandLogoUrl);
 
-      // Brand Title Header
-      doc.setFillColor(14, 165, 233); // Cyan
-      doc.rect(0, 0, pageWidth, 22, 'F');
-
-      doc.setTextColor(255, 255, 255);
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(15);
-      doc.text('IT Helpdesk - ITSM Service Performance & SLA Report', 14, 14);
+      // Brand Title Header with Page-1 Logo
+      const bannerH = drawPdfBrandHeader(doc, {
+        brandTitle,
+        subtitle: 'ITSM Service Performance & SLA Report',
+        logo: loadedLogo,
+        bannerHeight: 24,
+      });
 
       // Subheader Metadata
       doc.setTextColor(71, 85, 105);
       doc.setFontSize(9);
       doc.setFont('helvetica', 'normal');
-      doc.text(`Generated on: ${new Date().toLocaleString()}   |   Period: ${filterLabel}   |   Total Tickets: ${filteredTickets.length}`, 14, 30);
+      doc.text(`Generated on: ${new Date().toLocaleString()}   |   Period: ${filterLabel}   |   Total Tickets: ${filteredTickets.length}`, 14, bannerH + 7);
 
       // Section: Primary KPIs
       doc.setDrawColor(226, 232, 240);
-      doc.line(14, 34, pageWidth - 14, 34);
+      doc.line(14, bannerH + 10.5, pageWidth - 14, bannerH + 10.5);
 
       doc.setTextColor(15, 23, 42);
       doc.setFont('helvetica', 'bold');
@@ -392,15 +403,16 @@ export const ReportsView: React.FC<ReportsViewProps> = ({ metrics: initialMetric
         rowY += 6.5;
       });
 
-      // Footer
-      doc.setDrawColor(226, 232, 240);
-      doc.line(14, 280, pageWidth - 14, 280);
-      doc.setFontSize(7);
-      doc.setTextColor(148, 163, 184);
-      doc.text('IT Helpdesk Enterprise CMDB & Ticket Service Desk - Confidential Internal Analytics Document', 14, 285);
+      // Branded Footer
+      drawPdfBrandFooter(doc, {
+        brandTitle,
+        suffix: 'Enterprise CMDB & Ticket Service Desk - Confidential Internal Analytics Document',
+        allPages: true,
+      });
 
       // Trigger direct download
-      doc.save(`itsm_sla_report_${new Date().toISOString().slice(0, 10)}.pdf`);
+      const brandSlug = getBrandFileSlug(organization);
+      doc.save(`${brandSlug}_sla_report_${new Date().toISOString().slice(0, 10)}.pdf`);
 
       // Try browser print as secondary
       try {

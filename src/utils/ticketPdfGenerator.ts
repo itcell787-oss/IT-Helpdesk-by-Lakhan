@@ -1,5 +1,12 @@
 import { jsPDF } from 'jspdf';
-import { Ticket, TicketComment, TaskItem, WorkLog, User } from '../types';
+import { Ticket, TicketComment, TaskItem, WorkLog, User, Organization } from '../types';
+import {
+  getBrandTitle,
+  getSafeBrandLogoUrl,
+  loadLogoForPdf,
+  drawPdfBrandHeader,
+  drawPdfBrandFooter,
+} from './printBranding';
 
 export interface TicketPdfOptions {
   ticket: Ticket;
@@ -7,24 +14,40 @@ export interface TicketPdfOptions {
   tasks?: TaskItem[];
   workLogs?: WorkLog[];
   users?: User[];
+  organization?: Organization | null;
   organizationName?: string;
+  brandTitle?: string;
+  logoUrl?: string;
   triggerBrowserPrint?: boolean;
 }
 
 /**
  * Generates an official, publication-quality PDF report for an individual IT support ticket.
+ * Uses the configured Branding & Identity Product / Helpdesk Title and renders the brand logo on Page 1.
  * Also safely invokes window.print() if supported and requested, with fallback to PDF download.
  */
-export function generateTicketPdf({
+export async function generateTicketPdf({
   ticket,
   comments = [],
   tasks = [],
   workLogs = [],
   users = [],
-  organizationName = 'Lakhan Tech IT Helpdesk',
+  organization,
+  organizationName,
+  brandTitle: explicitBrandTitle,
+  logoUrl: explicitLogoUrl,
   triggerBrowserPrint = true,
-}: TicketPdfOptions): { success: boolean; filename: string } {
+}: TicketPdfOptions): Promise<{ success: boolean; filename: string }> {
   try {
+    const resolvedBrandTitle = (
+      explicitBrandTitle?.trim() ||
+      (organization ? getBrandTitle(organization) : '') ||
+      organizationName?.trim() ||
+      'IT Helpdesk'
+    );
+    const resolvedLogoUrl = explicitLogoUrl?.trim() || getSafeBrandLogoUrl(organization);
+    const loadedLogo = await loadLogoForPdf(resolvedLogoUrl);
+
     const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
     const pageWidth = doc.internal.pageSize.getWidth();
     const pageHeight = doc.internal.pageSize.getHeight();
@@ -40,31 +63,23 @@ export function generateTicketPdf({
         doc.setFontSize(8);
         doc.setTextColor(148, 163, 184);
         doc.text(`${ticket.id} — ${ticket.subject.slice(0, 50)}`, 14, currentY);
-        doc.text(organizationName, pageWidth - 14, currentY, { align: 'right' });
+        doc.text(resolvedBrandTitle, pageWidth - 14, currentY, { align: 'right' });
         doc.setDrawColor(226, 232, 240);
         doc.line(14, currentY + 2, pageWidth - 14, currentY + 2);
         currentY += 8;
       }
     };
 
-    // 1. Top Decorative Header Banner
-    doc.setFillColor(14, 165, 233); // Cyan 600
-    doc.rect(0, 0, pageWidth, 24, 'F');
+    // 1. Top Branded Header Banner with Page-1 Logo
+    const bannerH = drawPdfBrandHeader(doc, {
+      brandTitle: resolvedBrandTitle,
+      subtitle: 'OFFICIAL IT SUPPORT TICKET AUDIT & SERVICE REPORT',
+      rightBadge: `TICKET: ${ticket.id}`,
+      logo: loadedLogo,
+      bannerHeight: 24,
+    });
 
-    doc.setTextColor(255, 255, 255);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(14);
-    doc.text(organizationName.toUpperCase(), 14, 11);
-
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(8.5);
-    doc.text('OFFICIAL IT SUPPORT TICKET AUDIT & SERVICE REPORT', 14, 18);
-
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(11);
-    doc.text(`TICKET: ${ticket.id}`, pageWidth - 14, 15, { align: 'right' });
-
-    currentY = 32;
+    currentY = bannerH + 8;
 
     // 2. Ticket Status & Subject Header
     doc.setTextColor(15, 23, 42);
@@ -299,15 +314,12 @@ export function generateTicketPdf({
       });
     }
 
-    // 11. Footer on last page
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7);
-    doc.setTextColor(148, 163, 184);
-    doc.text(
-      `Printed from ${organizationName} on ${new Date().toLocaleString()} • IT Ticket ID: ${ticket.id} • Confidential Document`,
-      14,
-      pageHeight - 8
-    );
+    // 11. Branded Footer on all pages
+    drawPdfBrandFooter(doc, {
+      brandTitle: resolvedBrandTitle,
+      suffix: `Ticket ${ticket.id} • Printed ${new Date().toLocaleString()} • Confidential Document`,
+      allPages: true,
+    });
 
     // Filename
     const filename = `Ticket_${ticket.id}_${new Date().toISOString().slice(0, 10)}.pdf`;

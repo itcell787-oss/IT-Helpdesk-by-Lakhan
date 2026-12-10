@@ -31,10 +31,18 @@ import {
   LayoutGrid,
   Eye,
 } from 'lucide-react';
-import { Ticket, AuditLog, User, Asset, ApprovalRequest, DefaultEmailGatewayConfig, PortalAnnouncement, AnnouncementSeverity } from '../types';
+import { Ticket, AuditLog, User, Asset, ApprovalRequest, Organization, DefaultEmailGatewayConfig, PortalAnnouncement, AnnouncementSeverity } from '../types';
 import { api } from '../services/api';
 import { TechnicianShiftCard, LiveAttendanceState } from './TechnicianShiftTimer';
 import { AnnouncementsManager } from './AnnouncementsManager';
+import {
+  getBrandTitle,
+  getSafeBrandLogoUrl,
+  getBrandFileSlug,
+  loadLogoForPdf,
+  drawPdfBrandHeader,
+  drawPdfBrandFooter,
+} from '../utils/printBranding';
 
 interface DashboardViewProps {
   metrics: {
@@ -54,6 +62,7 @@ interface DashboardViewProps {
   tickets: Ticket[];
   assets?: Asset[];
   approvals?: ApprovalRequest[];
+  organization?: Organization | null;
   auditLogs: AuditLog[];
   users?: User[];
   currentUser?: User | null;
@@ -89,6 +98,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   tickets,
   assets = [],
   approvals = [],
+  organization,
   auditLogs,
   users = [],
   currentUser,
@@ -103,6 +113,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onOpenNewTicket,
   onOpenEmailSimulator,
 }) => {
+  const brandTitle = getBrandTitle(organization);
+  const brandLogoUrl = getSafeBrandLogoUrl(organization);
   const [showAnnouncementsModal, setShowAnnouncementsModal] = useState(false);
   const canManageAnnouncements = Boolean(
     currentUser && ['technician', 'admin', 'superadmin'].includes(currentUser.role)
@@ -324,28 +336,28 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     .slice(0, 5);
 
   // PDF Download function using jsPDF
-  const handlePrintDashboard = () => {
+  const handlePrintDashboard = async () => {
     try {
       const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
       const pageWidth = doc.internal.pageSize.getWidth();
+      const loadedLogo = await loadLogoForPdf(brandLogoUrl);
 
-      // Brand Title Header Banner
-      doc.setFillColor(14, 165, 233); // Cyan 600
-      doc.rect(0, 0, pageWidth, 22, 'F');
-
-      doc.setTextColor(255, 255, 255);
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(15);
-      doc.text('IT Helpdesk - Executive Operations Dashboard Report', 14, 14);
+      // Brand Title Header Banner with Page-1 Logo
+      const bannerH = drawPdfBrandHeader(doc, {
+        brandTitle,
+        subtitle: 'Executive Operations Dashboard Report',
+        logo: loadedLogo,
+        bannerHeight: 24,
+      });
 
       // Metadata
       doc.setTextColor(71, 85, 105);
       doc.setFontSize(9);
       doc.setFont('helvetica', 'normal');
-      doc.text(`Generated: ${new Date().toLocaleString()}   |   Period: ${filterLabel}   |   Total Tickets: ${activeMetrics.totalTickets}`, 14, 30);
+      doc.text(`Generated: ${new Date().toLocaleString()}   |   Period: ${filterLabel}   |   Total Tickets: ${activeMetrics.totalTickets}`, 14, bannerH + 7);
 
       doc.setDrawColor(226, 232, 240);
-      doc.line(14, 34, pageWidth - 14, 34);
+      doc.line(14, bannerH + 10.5, pageWidth - 14, bannerH + 10.5);
 
       // KPI Metrics Summary
       doc.setTextColor(15, 23, 42);
@@ -505,13 +517,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         distY
       );
 
-      // Footer
-      doc.setFontSize(7.5);
-      doc.setTextColor(148, 163, 184);
-      doc.text('CONFIDENTIAL - For internal IT Service Management and management audit only', 14, 285);
-      doc.text('Page 1 of 1', pageWidth - 30, 285);
+      // Branded Footer
+      drawPdfBrandFooter(doc, {
+        brandTitle,
+        suffix: 'CONFIDENTIAL - Internal IT Service Management Report',
+        allPages: true,
+      });
 
-      doc.save(`executive_dashboard_report_${dateFilter}_${new Date().toISOString().slice(0, 10)}.pdf`);
+      const brandSlug = getBrandFileSlug(organization);
+      doc.save(`${brandSlug}_dashboard_report_${dateFilter}_${new Date().toISOString().slice(0, 10)}.pdf`);
     } catch (err) {
       console.error('Failed to generate dashboard PDF:', err);
     }
@@ -555,7 +569,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `agent_ticket_resolution_${dateFilter}_${new Date().toISOString().slice(0, 10)}.csv`);
+    link.setAttribute('download', `${getBrandFileSlug(organization)}_agent_ticket_resolution_${dateFilter}_${new Date().toISOString().slice(0, 10)}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);

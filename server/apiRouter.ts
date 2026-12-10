@@ -3454,11 +3454,14 @@ apiRouter.post('/assets/bulk-create', (req: Request, res: Response) => {
   if (!Array.isArray(newAssetsList) || newAssetsList.length === 0) {
     return res.status(400).json({ error: 'assets array is required' });
   }
+  if (newAssetsList.length > 300) {
+    return res.status(400).json({ error: 'Maximum 300 assets can be batch added at once.' });
+  }
 
   const actor = getActor(req);
 
-  if (actor.role === 'requester') {
-    return res.status(403).json({ error: 'Access denied: Requesters cannot register hardware assets.' });
+  if (actor.role === 'requester' || actor.role === 'manager') {
+    return res.status(403).json({ error: 'Access denied: You do not have permission to register hardware assets.' });
   }
 
   const currentAssets = db.get('assets');

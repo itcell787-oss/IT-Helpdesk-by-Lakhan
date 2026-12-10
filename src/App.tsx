@@ -1487,6 +1487,7 @@ export default function App() {
                 tickets={tickets}
                 assets={assets}
                 approvals={approvals}
+                organization={organization}
                 users={availableUsers}
                 currentUser={currentUser}
                 technicianAttendance={technicianAttendance}
@@ -1510,6 +1511,7 @@ export default function App() {
               <TicketListView
                 tickets={tickets}
                 users={availableUsers}
+                organization={organization}
                 organizations={organizations}
                 customFields={customFields}
                 assets={assets}
@@ -1549,6 +1551,7 @@ export default function App() {
               <TicketListView
                 tickets={tickets}
                 users={availableUsers}
+                organization={organization}
                 organizations={organizations}
                 customFields={customFields}
                 assets={assets}
@@ -1588,6 +1591,7 @@ export default function App() {
               <TicketListView
                 tickets={tickets}
                 users={availableUsers}
+                organization={organization}
                 organizations={organizations}
                 customFields={customFields}
                 assets={assets}
@@ -1627,6 +1631,7 @@ export default function App() {
               <TicketListView
                 tickets={tickets}
                 users={availableUsers}
+                organization={organization}
                 organizations={organizations}
                 customFields={customFields}
                 assets={assets}
@@ -1674,6 +1679,7 @@ export default function App() {
                 assets={assets}
                 systemSettings={systemSettings || organization?.systemSettings}
                 currentUser={currentUser}
+                organization={organization}
                 organizations={organizations}
                 isMaximized={workspaceMaximized}
                 onToggleMaximize={isStaffLoggedIn ? () => setIsTicketWorkspaceMaximized((v) => !v) : undefined}
@@ -1731,6 +1737,7 @@ export default function App() {
               <AssetListView
                 assets={assets}
                 users={availableUsers}
+                organization={organization}
                 currentUser={currentUser}
                 technicianAttendance={technicianAttendance}
                 onCreateAsset={handleCreateAsset}
@@ -1788,6 +1795,7 @@ export default function App() {
                   </div>
                 </div>
                 <SeatingPlanView
+                  organization={organization}
                   organizations={organizations}
                   users={availableUsers}
                   assets={assets}
@@ -1852,7 +1860,7 @@ export default function App() {
             )}
 
             {currentUser && activeView === 'reports' && metrics && (
-              <ReportsView metrics={metrics} tickets={tickets} users={availableUsers} />
+              <ReportsView metrics={metrics} tickets={tickets} users={availableUsers} organization={organization} />
             )}
 
             {currentUser && activeView === 'email-channels' && (

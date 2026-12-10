@@ -2835,6 +2835,141 @@ async function runTestSuite() {
 
   await testTeamManagerGovernanceAndRouting();
 
+  // =========================================================================
+  // SUITE: Batch Add Assets (1-300 limit, exact naming without #1/#2) & Print Branding
+  // =========================================================================
+  const testBatchAssetsAndPrintBranding = async () => {
+    console.log('\n🧪 Running Suite: Batch Add Assets (1-300, Exact Naming) & Print Branding');
+    const express = (await import('express')).default;
+    const { apiRouter } = await import('../server/apiRouter');
+    const { getBrandTitle, getSafeBrandLogoUrl, getBrandFileSlug } = await import('../src/utils/printBranding');
+
+    // 1. Branding helpers pull configured Product / Helpdesk Title and safe Logo URL
+    const brandedOrg = {
+      id: 'org-brand',
+      name: 'Acme Global Corp',
+      branding: {
+        productName: 'Acme Enterprise Service Desk',
+        logoUrl: 'https://cdn.example.com/acme-logo.png',
+      },
+    } as any;
+    const unbrandedOrg = {
+      id: 'org-plain',
+      name: 'Plain Org',
+    } as any;
+    const unsafeLogoOrg = {
+      id: 'org-unsafe',
+      name: 'Unsafe Org',
+      branding: {
+        productName: 'Secure Desk',
+        logoUrl: 'javascript:alert(1)',
+      },
+    } as any;
+    const svgLogoOrg = {
+      id: 'org-svg',
+      name: 'Svg Org',
+      branding: {
+        productName: 'SVG Desk',
+        logoUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+      },
+    } as any;
+
+    assert(
+      'getBrandTitle returns configured Product / Helpdesk Title from Branding & Identity',
+      getBrandTitle(brandedOrg) === 'Acme Enterprise Service Desk'
+    );
+    assert(
+      'getBrandTitle falls back to org name when branding.productName is unset',
+      getBrandTitle(unbrandedOrg) === 'Plain Org'
+    );
+    assert(
+      'getBrandFileSlug derives clean filename slug from Product / Helpdesk Title',
+      getBrandFileSlug(brandedOrg) === 'acme_enterprise_service_desk'
+    );
+    assert(
+      'getSafeBrandLogoUrl allows valid HTTPS logos and blocks javascript: and SVG data URIs',
+      getSafeBrandLogoUrl(brandedOrg) === 'https://cdn.example.com/acme-logo.png' &&
+        getSafeBrandLogoUrl(unsafeLogoOrg) === undefined &&
+        getSafeBrandLogoUrl(svgLogoOrg) === undefined
+    );
+
+    // 2. API bulk-create up to 300 assets preserving exact item name (no #1/#2 suffix)
+    const app = express();
+    app.use(express.json({ limit: '5mb' }));
+    app.use('/api', apiRouter);
+    const server = await new Promise<any>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const addr = server.address();
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const superadmin = (db.get('users') || []).find((u: User) => u.role === 'superadmin')!;
+      const managerUser =
+        (db.get('users') || []).find((u: User) => u.role === 'manager') ||
+        ({
+          id: 'usr-batch-mgr',
+          name: 'Batch Test Manager',
+          email: 'batch.mgr@test.local',
+          role: 'manager',
+          organizationId: 'org-1',
+          status: 'active',
+        } as User);
+      if (!(db.get('users') || []).some((u: User) => u.id === managerUser.id)) {
+        db.set('users', [...(db.get('users') || []), managerUser]);
+      }
+
+      // Create 300 identical-name assets ("Email License")
+      const batch300 = Array.from({ length: 300 }, () => ({
+        name: 'Email License',
+        type: 'software_license',
+        category: 'Software License',
+        lifecycleStatus: 'in_stock',
+        status: 'in_stock',
+        organizationId: 'org-1',
+      }));
+      const res300 = await fetch(`${baseUrl}/api/assets/bulk-create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({ assets: batch300 }),
+      });
+      const json300 = (await res300.json()) as any;
+      const created300: any[] = Array.isArray(json300?.createdAssets) ? json300.createdAssets : [];
+      assert(
+        'Bulk-create accepts 300 assets and preserves exact clean name ("Email License") with no #1/#2 suffix',
+        res300.status === 201 &&
+          json300?.createdCount === 300 &&
+          created300.length === 300 &&
+          created300.every((a) => a.name === 'Email License' && !/#\d+/.test(a.name))
+      );
+
+      // Reject > 300 assets with 400
+      const batch301 = Array.from({ length: 301 }, () => ({
+        name: 'Email License',
+        type: 'software_license',
+        organizationId: 'org-1',
+      }));
+      const res301 = await fetch(`${baseUrl}/api/assets/bulk-create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+        body: JSON.stringify({ assets: batch301 }),
+      });
+      assert('Bulk-create rejects batches exceeding 300 assets with HTTP 400', res301.status === 400);
+
+      // Block Team Manager from bulk-creating assets (403)
+      const resMgrBulk = await fetch(`${baseUrl}/api/assets/bulk-create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-user-id': managerUser.id },
+        body: JSON.stringify({ assets: [{ name: 'Email License', type: 'software_license' }] }),
+      });
+      assert('Team Manager is blocked (403) from bulk-creating assets', resMgrBulk.status === 403);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  };
+
+  await testBatchAssetsAndPrintBranding();
+
   try {
     fs.copyFileSync('data/database.seed.json', 'data/database.json');
     if (fs.existsSync('data/database.json.bak')) {
