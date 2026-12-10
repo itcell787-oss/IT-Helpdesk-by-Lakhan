@@ -142,6 +142,7 @@ export function normalizeEmailAttachments(rawAttachments?: any[]): Array<{
 class EmailGatewayService {
   private deliveryLogs: OutboundEmailRecord[] = [];
   private pollingTimer: NodeJS.Timeout | null = null;
+  private isPollingMailbox = false;
 
   public getDeliveryLogs(): OutboundEmailRecord[] {
     return [...this.deliveryLogs];
@@ -152,6 +153,107 @@ class EmailGatewayService {
     if (this.deliveryLogs.length > 100) {
       this.deliveryLogs = this.deliveryLogs.slice(0, 100);
     }
+    if (record.ticketId && record.messageId) {
+      this.appendTicketThreadMessageId(record.ticketId, record.messageId);
+    }
+  }
+
+  public normalizeMessageId(raw?: string | null): string {
+    if (!raw) return '';
+    return String(raw).replace(/[<>]/g, '').trim().toLowerCase();
+  }
+
+  public appendTicketThreadMessageId(ticketId: string, messageId?: string | null) {
+    const cleanId = this.normalizeMessageId(messageId);
+    if (!ticketId || !cleanId) return;
+    try {
+      const tickets = db.get('tickets') || [];
+      const idx = tickets.findIndex((t) => t.id === ticketId);
+      if (idx === -1) return;
+      const existingList = Array.isArray(tickets[idx].emailThreadMessageIds)
+        ? tickets[idx].emailThreadMessageIds!
+        : [];
+      const normalizedSet = new Set(existingList.map((m) => this.normalizeMessageId(m)).filter(Boolean));
+      if (!normalizedSet.has(cleanId)) {
+        const nextList = [...existingList, cleanId].slice(-50);
+        tickets[idx] = {
+          ...tickets[idx],
+          emailMessageId: tickets[idx].emailMessageId || cleanId,
+          emailThreadMessageIds: nextList,
+        };
+        db.set('tickets', tickets);
+      }
+    } catch {}
+  }
+
+  private getTicketThreadHeaders(ticket: Ticket): { inReplyTo?: string; references?: string[] } {
+    const ids: string[] = [];
+    if (ticket.emailMessageId) ids.push(this.normalizeMessageId(ticket.emailMessageId));
+    if (Array.isArray(ticket.emailThreadMessageIds)) {
+      for (const m of ticket.emailThreadMessageIds) {
+        const norm = this.normalizeMessageId(m);
+        if (norm && !ids.includes(norm)) ids.push(norm);
+      }
+    }
+    const comments = (db.get('comments') || []).filter((c) => c.ticketId === ticket.id && c.emailMessageId);
+    for (const c of comments) {
+      const norm = this.normalizeMessageId(c.emailMessageId);
+      if (norm && !ids.includes(norm)) ids.push(norm);
+    }
+    const validRfcIds = ids
+      .filter((id) => id.includes('@') && !id.startsWith('sim-') && !id.startsWith('msg-'))
+      .map((id) => `<${id}>`);
+    if (validRfcIds.length === 0) return {};
+    return {
+      inReplyTo: validRfcIds[validRfcIds.length - 1],
+      references: validRfcIds.slice(-10),
+    };
+  }
+
+  public htmlToReadableText(html: string): string {
+    if (!html) return '';
+    let text = String(html);
+    // Remove style, script, head blocks
+    text = text.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '');
+    text = text.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '');
+    text = text.replace(/<head[^>]*>[\s\S]*?<\/head>/gi, '');
+    // Convert common block/line break tags to newlines before stripping tags
+    text = text.replace(/<br\s*\/?>/gi, '\n');
+    text = text.replace(/<\/(p|div|tr|li|h[1-6]|blockquote)>/gi, '\n');
+    text = text.replace(/<(p|div|blockquote)[^>]*>/gi, '\n');
+    // Strip remaining HTML tags
+    text = text.replace(/<[^>]+>/g, '');
+    // Decode common HTML entities
+    text = text
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&apos;/gi, "'");
+    return text
+      .replace(/\r\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  public normalizeSubjectForThreadMatch(rawSubject: string): string {
+    if (!rawSubject) return '';
+    let s = rawSubject.trim();
+    // Repeatedly strip Re:/Fwd:/Fw:/Aw:/Sv: and [ITL-xxx] / [IT-Desk] bracket tokens and helpdesk status prefixes
+    let prev = '';
+    while (s !== prev) {
+      prev = s;
+      s = s
+        .replace(/^((re|fwd|fw|aw|sv|res|enc)\s*:\s*)+/i, '')
+        .replace(/^\[[^\]]{2,40}\]\s*/, '')
+        .replace(/^Support Ticket Created\s*:\s*/i, '')
+        .replace(/^Status Update\s*:\s*[^-–—]+[-–—]\s*/i, '')
+        .replace(/^Ticket\s+[a-zA-Z\s]+\s+by\s+Requester\s*\([^)]*\)\s*[-–—]\s*/i, '')
+        .replace(/^Approval Required\s*:\s*/i, '')
+        .trim();
+    }
+    return s.replace(/\s+/g, ' ').trim().toLowerCase();
   }
 
   /**
@@ -577,15 +679,30 @@ class EmailGatewayService {
    */
   public cleanEmailReplyBody(rawBody: string): string {
     if (!rawBody) return '';
-    const lines = rawBody.split(/\r?\n/);
+    const normalized = rawBody.replace(/\r\n/g, '\n');
+    const lines = normalized.split('\n');
     const cleanLines: string[] = [];
-    for (const line of lines) {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
       const trimmed = line.trim();
+      const nextTrimmed = (lines[i + 1] || '').trim();
+      const next2Trimmed = (lines[i + 2] || '').trim();
+
+      // Standard blockquote marker
       if (/^\s*>/.test(line)) break;
+      // Single-line Gmail / Apple Mail quote header: "On Wed, Dec 9, 2026 at 10:15 PM ... wrote:"
       if (/^On\s+.+wrote:\s*$/i.test(trimmed)) break;
+      // Multi-line Gmail / Apple Mail quote header where "wrote:" wraps onto the next line
+      if (/^On\s+.+(\d{4}|am|pm|@)/i.test(trimmed) && (/wrote:\s*$/i.test(nextTrimmed) || /wrote:\s*$/i.test(next2Trimmed))) break;
+      // Outlook / Exchange divider or multi-line "From: ... / Sent: ..." block
       if (/^[-_]{3,}\s*(Original Message|Forwarded message)\s*[-_]{3,}/i.test(trimmed)) break;
       if (/^From:\s+.+Sent:\s+/i.test(trimmed)) break;
+      if (/^From:\s+.+/i.test(trimmed) && (/^(Sent|Date):\s+/i.test(nextTrimmed) || /^(Sent|Date|To):\s+/i.test(next2Trimmed))) break;
       if (/^_{10,}/.test(trimmed)) break;
+      // Helpdesk own reply footer
+      if (/^To add a response, reply directly to this email/i.test(trimmed)) break;
+      if (/^Ticket:\s*\[ITL-\d+\]/i.test(trimmed) && cleanLines.some((l) => l.trim().length > 0)) break;
+
       cleanLines.push(line);
     }
     const clean = cleanLines.join('\n').trim();
@@ -650,11 +767,18 @@ class EmailGatewayService {
 
     try {
       const transporter = this.createTransporter(config);
+      const threadHeaders = this.getTicketThreadHeaders(params.ticket);
       const info = await transporter.sendMail({
         from: `"${config.fromName}" <${config.fromEmail}>`,
         to,
         cc: cc.length > 0 ? cc : undefined,
         replyTo: config.replyToEmail || config.fromEmail,
+        inReplyTo: threadHeaders.inReplyTo,
+        references: threadHeaders.references,
+        headers: {
+          'X-IT-Helpdesk-Outbound': '1',
+          'X-IT-Helpdesk-Ticket-ID': params.ticket.id,
+        },
         subject,
         attachments: mailAttachments.length > 0 ? mailAttachments : undefined,
         text: `Ticket: [${params.ticket.id}] ${params.ticket.subject}\nFrom: ${params.authorName}\n\n${params.comment.content}\n\n---\nTo add a response, reply directly to this email.\nIT Helpdesk Support`,
@@ -921,11 +1045,18 @@ class EmailGatewayService {
 
     try {
       const transporter = this.createTransporter(config);
+      const threadHeaders = this.getTicketThreadHeaders(params.ticket);
       const info = await transporter.sendMail({
         from: `"${config.fromName}" <${config.fromEmail}>`,
         to,
         cc: cc.length > 0 ? cc : undefined,
         replyTo: config.replyToEmail || config.fromEmail,
+        inReplyTo: threadHeaders.inReplyTo,
+        references: threadHeaders.references,
+        headers: {
+          'X-IT-Helpdesk-Outbound': '1',
+          'X-IT-Helpdesk-Ticket-ID': params.ticket.id,
+        },
         subject,
         text: textContent,
         html: htmlContent,
@@ -997,11 +1128,18 @@ class EmailGatewayService {
 
     try {
       const transporter = this.createTransporter(config);
+      const threadHeaders = this.getTicketThreadHeaders(ticket);
       const info = await transporter.sendMail({
         from: `"${config.fromName}" <${config.fromEmail}>`,
         to: ticket.requesterEmail,
         cc: cc.length > 0 ? cc : undefined,
         replyTo: config.replyToEmail || config.fromEmail,
+        inReplyTo: threadHeaders.inReplyTo,
+        references: threadHeaders.references,
+        headers: {
+          'X-IT-Helpdesk-Outbound': '1',
+          'X-IT-Helpdesk-Ticket-ID': ticket.id,
+        },
         subject,
         text: `Your ticket [${ticket.id}] "${ticket.subject}" has been successfully logged with our IT Helpdesk team.\n\nStatus: ${ticket.status}\nPriority: ${ticket.priority}\nCategory: ${ticket.category}\n\nOur team is working on your request. You can reply directly to this email to add updates.\n\nIT Helpdesk Support`,
         html: `
@@ -1544,58 +1682,130 @@ class EmailGatewayService {
       };
     }
 
-    // 1. Threaded reply detection (checked first so replies are NEVER dropped by content hash):
-    // Check (a) subject has [ITL-XXXXXX] or ITL-XXXXXX
-    // Check (b) inReplyTo / references match a known ticket messageId
-    // Check (c) quoted reply body contains [ITL-XXXXXX]
+    // 1. Threaded reply detection (checked first so replies are NEVER dropped by content hash or disabled new-ticket setting):
+    // Check (a) subject has [ITL-XXXXXX], ITL-XXXXXX, any existing ticket ID, or custom bracketed ticket number
+    // Check (b) inReplyTo / references match persisted ticket thread message IDs, comments, or delivery logs
+    // Check (c) quoted reply body contains [ITL-XXXXXX] or an existing ticket ID
+    // Check (d) email is a reply (Re:/In-Reply-To/References) whose normalized subject matches an existing ticket for this sender/CC (including resolved/closed)
     let detectedTicketId: string | null = null;
 
-    // (a) Match in subject line (e.g. "[ITL-000115]", "ITL-000115", "Re: ITL-000115: ...")
-    const match = subject.match(/(?:\[|\b)(ITL-\d+)(?:\]|\b)/i);
+    // (a) Match in subject line (e.g. "[ITL-000115]", "ITL-000115", "Re: [IT-Desk-000115] ...", "Re: ITL-000115: ...")
+    const match = subject.match(/(?:\[|\b|#)(ITL-\d+)(?:\]|\b)/i);
     if (match) {
       detectedTicketId = match[1].toUpperCase();
     }
+    if (!detectedTicketId) {
+      const upperSubject = subject.toUpperCase();
+      const directTicketMatch = tickets.find((t) => {
+        if (!t.id) return false;
+        const tid = t.id.toUpperCase();
+        if (upperSubject.includes(tid)) return true;
+        // Also match custom prefix + numeric portion like [IT-Desk-000115] or #000115 when ticket id is ITL-000115
+        const numMatch = tid.match(/^ITL-(\d{4,})$/);
+        if (numMatch) {
+          const numRegex = new RegExp(`(?:\\[[^\\]]*[-#\\s]|#)${numMatch[1]}(?:\\]|\\b)`, 'i');
+          if (numRegex.test(subject)) return true;
+        }
+        return false;
+      });
+      if (directTicketMatch) {
+        detectedTicketId = directTicketMatch.id;
+      }
+    }
 
-    // (b) Check in-reply-to / references in comments or delivery logs
+    // (b) Check in-reply-to / references against persisted ticket thread IDs, comments, and delivery logs
     if (!detectedTicketId && (payload.inReplyTo || payload.references)) {
       const refList: string[] = [];
-      if (payload.inReplyTo) refList.push(payload.inReplyTo);
+      if (payload.inReplyTo) refList.push(...String(payload.inReplyTo).split(/[\s,]+/));
       if (payload.references) {
-        if (Array.isArray(payload.references)) refList.push(...payload.references);
-        else refList.push(...String(payload.references).split(/\s+/));
+        if (Array.isArray(payload.references)) {
+          for (const r of payload.references) refList.push(...String(r).split(/[\s,]+/));
+        } else {
+          refList.push(...String(payload.references).split(/[\s,]+/));
+        }
       }
-      const allComments = db.get('comments') || [];
-      const cleanRefs = refList.map((r) => r.replace(/[<>]/g, '').trim().toLowerCase());
-      const matchedComment = allComments.find(
-        (c) => c.emailMessageId && cleanRefs.includes(c.emailMessageId.replace(/[<>]/g, '').trim().toLowerCase())
-      );
-      if (matchedComment) {
-        detectedTicketId = matchedComment.ticketId;
-      }
+      const cleanRefs = Array.from(new Set(refList.map((r) => this.normalizeMessageId(r)).filter(Boolean)));
 
-      if (!detectedTicketId) {
-        const matchedDelivery = this.deliveryLogs.find(
-          (d) => d.messageId && cleanRefs.includes(d.messageId.replace(/[<>]/g, '').trim().toLowerCase())
-        );
-        if (matchedDelivery && matchedDelivery.ticketId) {
-          detectedTicketId = matchedDelivery.ticketId;
+      if (cleanRefs.length > 0) {
+        // Check persisted ticket emailMessageId & emailThreadMessageIds first (survives server restarts!)
+        const matchedTicketByRef = tickets.find((t) => {
+          if (t.emailMessageId && cleanRefs.includes(this.normalizeMessageId(t.emailMessageId))) return true;
+          if (Array.isArray(t.emailThreadMessageIds)) {
+            return t.emailThreadMessageIds.some((m) => cleanRefs.includes(this.normalizeMessageId(m)));
+          }
+          return false;
+        });
+        if (matchedTicketByRef) {
+          detectedTicketId = matchedTicketByRef.id;
+        }
+
+        if (!detectedTicketId) {
+          const allComments = db.get('comments') || [];
+          const matchedComment = allComments.find(
+            (c) => c.emailMessageId && cleanRefs.includes(this.normalizeMessageId(c.emailMessageId))
+          );
+          if (matchedComment) {
+            detectedTicketId = matchedComment.ticketId;
+          }
+        }
+
+        if (!detectedTicketId) {
+          const matchedDelivery = this.deliveryLogs.find(
+            (d) => d.messageId && cleanRefs.includes(this.normalizeMessageId(d.messageId))
+          );
+          if (matchedDelivery && matchedDelivery.ticketId) {
+            detectedTicketId = matchedDelivery.ticketId;
+          }
         }
       }
     }
 
     // (c) Check quoted text in body if subject didn't explicitly have the ticket ID
     if (!detectedTicketId && body) {
-      const bodyMatch = body.match(/(?:Ticket:\s*\[|\bTicket\s*#?\s*|\[)(ITL-\d+)(?:\]|\b)/i);
-      if (bodyMatch) {
-        const candidateId = bodyMatch[1].toUpperCase();
+      const bodyMatches = body.matchAll(/(?:Ticket:\s*\[|\bTicket\s*#?\s*|\[|\b)(ITL-\d+)(?:\]|\b)/gi);
+      const senderUserForMatch = users.find((u) => (u.email || '').toLowerCase() === cleanFrom);
+      const isStaffSender = Boolean(senderUserForMatch && senderUserForMatch.role !== 'requester');
+
+      for (const bm of bodyMatches) {
+        const candidateId = bm[1].toUpperCase();
         const candidate = tickets.find((t) => t.id === candidateId);
-        if (
-          candidate &&
-          (candidate.requesterEmail.toLowerCase() === cleanFrom ||
-            candidate.ccRecipients?.some((c) => c.toLowerCase() === cleanFrom))
-        ) {
+        if (!candidate) continue;
+        const isRequester = (candidate.requesterEmail || '').toLowerCase() === cleanFrom;
+        const isCc = (candidate.ccRecipients || []).some((c) => c.toLowerCase() === cleanFrom);
+        const isManager = (candidate.managerEmail || '').toLowerCase() === cleanFrom;
+        const sameOrgRegistered = Boolean(
+          senderUserForMatch &&
+            candidate.organizationId &&
+            senderUserForMatch.organizationId === candidate.organizationId
+        );
+        if (isRequester || isCc || isManager || isStaffSender || sameOrgRegistered) {
           detectedTicketId = candidateId;
+          break;
         }
+      }
+    }
+
+    // (d) Reply-header / Re: subject match across ALL tickets (including resolved/closed) for requester or CC
+    const looksLikeReply =
+      /^((re|aw|sv|res)\s*:)/i.test(subject) ||
+      Boolean(payload.inReplyTo) ||
+      Boolean(payload.references);
+    const normalizedThreadSubject = this.normalizeSubjectForThreadMatch(subject);
+    if (!detectedTicketId && looksLikeReply && normalizedThreadSubject) {
+      const matchingBySubject = tickets
+        .filter((t) => {
+          const isParticipant =
+            (t.requesterEmail || '').toLowerCase() === cleanFrom ||
+            (t.ccRecipients || []).some((c) => c.toLowerCase() === cleanFrom) ||
+            (t.managerEmail || '').toLowerCase() === cleanFrom;
+          if (!isParticipant) return false;
+          const ticketNormSubj = this.normalizeSubjectForThreadMatch(t.subject || '');
+          return Boolean(ticketNormSubj) && ticketNormSubj === normalizedThreadSubject;
+        })
+        .sort((a, b) => Date.parse(b.updatedAt || b.createdAt || '0') - Date.parse(a.updatedAt || a.createdAt || '0'));
+
+      if (matchingBySubject.length > 0) {
+        detectedTicketId = matchingBySubject[0].id;
       }
     }
 
@@ -1606,8 +1816,14 @@ class EmailGatewayService {
 
         // Check if this identical email message was already added as a comment to this ticket
         const comments = db.get('comments') || [];
-        const isDuplicateMsg = rawMsgId && comments.some(
-          (c) => c.ticketId === existing.id && c.emailMessageId && c.emailMessageId.replace(/[<>]/g, '').trim().toLowerCase() === rawMsgId
+        const isDuplicateMsg = Boolean(
+          rawMsgId &&
+            comments.some(
+              (c) =>
+                c.ticketId === existing.id &&
+                c.emailMessageId &&
+                this.normalizeMessageId(c.emailMessageId) === rawMsgId
+            )
         );
 
         if (isDuplicateMsg) {
@@ -1627,7 +1843,7 @@ class EmailGatewayService {
         let authorName = fromName || cleanFrom.split('@')[0];
         let authorRole: 'requester' | 'technician' | 'admin' | 'superadmin' | 'manager' = 'requester';
 
-        const senderUser = users.find((u) => u.email.toLowerCase() === cleanFrom);
+        const senderUser = users.find((u) => (u.email || '').toLowerCase() === cleanFrom);
         if (senderUser) {
           authorId = senderUser.id;
           authorName = senderUser.name;
@@ -1661,6 +1877,15 @@ class EmailGatewayService {
         existing.lastReplyBy = 'requester';
         existing.lastReplyAt = new Date().toISOString();
 
+        // Persist inbound reply Message-ID on ticket thread list so future replies match even after server restarts
+        if (rawMsgId) {
+          const prevThreadIds = Array.isArray(existing.emailThreadMessageIds) ? existing.emailThreadMessageIds : [];
+          if (!prevThreadIds.map((m) => this.normalizeMessageId(m)).includes(rawMsgId)) {
+            existing.emailThreadMessageIds = [...prevThreadIds, rawMsgId].slice(-50);
+          }
+          if (!existing.emailMessageId) existing.emailMessageId = rawMsgId;
+        }
+
         // Also append newly received attachments to ticket attachments pool
         if (normalizedAttachments.length > 0) {
           const existingAtts = existing.attachments || [];
@@ -1681,6 +1906,14 @@ class EmailGatewayService {
           existing.status = 'in_progress'; // Automatically resume ticket upon requester response
         }
         db.set('tickets', tickets);
+
+        // Update email channel activity timestamp & count
+        const channels = db.get('emailChannels') || [];
+        if (channels.length > 0) {
+          channels[0].totalProcessed = (channels[0].totalProcessed || 0) + 1;
+          channels[0].lastPolledAt = new Date().toISOString();
+          db.set('emailChannels', channels);
+        }
 
         // Record audit trail entry
         const auditLogs = db.get('auditLogs') || [];
@@ -1751,7 +1984,8 @@ class EmailGatewayService {
       // If user sent a follow-up email on the same topic:
       // Append it as a comment to their existing ticket rather than creating a duplicate ticket!
       console.log(`[Email Intake] Same topic detected for requester ${cleanFrom}. Appending as comment to existing ticket ${activeTicket.id}`);
-      const senderUser = users.find((u) => u.email.toLowerCase() === cleanFrom);
+      const senderUser = users.find((u) => (u.email || '').toLowerCase() === cleanFrom);
+      const cleanFollowUp = this.cleanEmailReplyBody(body);
       const comment: TicketComment = {
         id: `cmt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
         ticketId: activeTicket.id,
@@ -1760,11 +1994,11 @@ class EmailGatewayService {
         authorEmail: cleanFrom,
         authorRole: senderUser ? senderUser.role : 'requester',
         isInternal: false,
-        content: body,
+        content: cleanFollowUp || body,
         createdAt: new Date().toISOString(),
         emailMessageId: payload.messageId,
-        emailDispatched: true,
-        emailRecipient: activeTicket.requesterEmail,
+        emailDispatched: false,
+        emailRecipient: undefined,
         attachments: normalizedAttachments.length > 0 ? normalizedAttachments : undefined,
       };
 
@@ -1775,6 +2009,14 @@ class EmailGatewayService {
       activeTicket.hasRequesterReply = true;
       activeTicket.lastReplyBy = 'requester';
       activeTicket.lastReplyAt = new Date().toISOString();
+
+      if (rawMsgId) {
+        const prevThreadIds = Array.isArray(activeTicket.emailThreadMessageIds) ? activeTicket.emailThreadMessageIds : [];
+        if (!prevThreadIds.map((m) => this.normalizeMessageId(m)).includes(rawMsgId)) {
+          activeTicket.emailThreadMessageIds = [...prevThreadIds, rawMsgId].slice(-50);
+        }
+        if (!activeTicket.emailMessageId) activeTicket.emailMessageId = rawMsgId;
+      }
 
       if (normalizedAttachments.length > 0) {
         const existingAtts = activeTicket.attachments || [];
@@ -1929,6 +2171,8 @@ class EmailGatewayService {
       slaStatus: 'within_target',
       slaFirstResponseDeadline: firstResponseDeadline,
       slaResolutionDeadline: resolutionDeadline,
+      emailMessageId: rawMsgId || undefined,
+      emailThreadMessageIds: rawMsgId ? [rawMsgId] : [],
       attachments: normalizedAttachments.length > 0 ? normalizedAttachments : undefined,
     };
 
@@ -1962,15 +2206,156 @@ class EmailGatewayService {
   }
 
   /**
-   * Polls configured IMAP or POP3 mailbox for unread emails and converts them to tickets
+   * Helper: Fetches recent raw RFC822 messages from a POP3 mailbox over TCP or TLS
+   */
+  private fetchPop3Messages(params: {
+    host: string;
+    port: number;
+    secure: boolean;
+    username: string;
+    password: string;
+    maxMessages?: number;
+  }): Promise<Array<{ uidl: string; raw: Buffer }>> {
+    return new Promise((resolve, reject) => {
+      const { host, port, secure, username, password, maxMessages = 20 } = params;
+      const socket: net.Socket = secure
+        ? tls.connect({ host, port, rejectUnauthorized: false, servername: host })
+        : net.connect({ host, port });
+
+      let buffer = '';
+      let state: 'greeting' | 'user' | 'pass' | 'uidl' | 'retr' | 'quit' = 'greeting';
+      let pendingUidlList: Array<{ num: number; uidl: string }> = [];
+      let currentIndex = 0;
+      const results: Array<{ uidl: string; raw: Buffer }> = [];
+      let settled = false;
+
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        try {
+          socket.destroy();
+        } catch {}
+        if (err) reject(err);
+        else resolve(results);
+      };
+
+      socket.setTimeout(15000, () => finish(new Error(`POP3 connection timed out (${host}:${port})`)));
+      socket.on('error', (err) => finish(err));
+
+      const sendNextRetr = () => {
+        if (currentIndex >= pendingUidlList.length) {
+          state = 'quit';
+          socket.write('QUIT\r\n');
+          return;
+        }
+        state = 'retr';
+        socket.write(`RETR ${pendingUidlList[currentIndex].num}\r\n`);
+      };
+
+      socket.on('data', (chunk) => {
+        buffer += chunk.toString('binary');
+
+        if (state === 'greeting' || state === 'user' || state === 'pass' || state === 'quit') {
+          const lineEnd = buffer.indexOf('\r\n');
+          if (lineEnd === -1) return;
+          const line = buffer.slice(0, lineEnd);
+          buffer = buffer.slice(lineEnd + 2);
+
+          if (!line.startsWith('+OK')) {
+            if (state === 'quit') {
+              finish();
+            } else {
+              finish(new Error(`POP3 ${state} failed: ${line}`));
+            }
+            return;
+          }
+
+          if (state === 'greeting') {
+            state = 'user';
+            socket.write(`USER ${username}\r\n`);
+          } else if (state === 'user') {
+            state = 'pass';
+            socket.write(`PASS ${password}\r\n`);
+          } else if (state === 'pass') {
+            state = 'uidl';
+            socket.write('UIDL\r\n');
+          } else if (state === 'quit') {
+            finish();
+          }
+          return;
+        }
+
+        if (state === 'uidl') {
+          const endIdx = buffer.indexOf('\r\n.\r\n');
+          if (endIdx === -1) return;
+          const block = buffer.slice(0, endIdx);
+          buffer = buffer.slice(endIdx + 5);
+          const lines = block.split('\r\n');
+          const statusLine = lines.shift() || '';
+          if (!statusLine.startsWith('+OK')) {
+            finish(new Error(`POP3 UIDL failed: ${statusLine}`));
+            return;
+          }
+          const parsedList: Array<{ num: number; uidl: string }> = [];
+          for (const l of lines) {
+            const parts = l.trim().split(/\s+/);
+            const num = parseInt(parts[0], 10);
+            const uidl = parts[1];
+            if (Number.isFinite(num) && uidl) {
+              parsedList.push({ num, uidl });
+            }
+          }
+          const recent = parsedList.slice(-maxMessages);
+          pendingUidlList = recent.filter(
+            (item) => !this.isMessageAlreadyProcessed(undefined, `pop3:${host}:${item.uidl}`)
+          );
+          currentIndex = 0;
+          sendNextRetr();
+          return;
+        }
+
+        if (state === 'retr') {
+          const endIdx = buffer.indexOf('\r\n.\r\n');
+          if (endIdx === -1) return;
+          const block = buffer.slice(0, endIdx);
+          buffer = buffer.slice(endIdx + 5);
+          const firstCrlf = block.indexOf('\r\n');
+          const statusLine = firstCrlf === -1 ? block : block.slice(0, firstCrlf);
+          const bodyStr = firstCrlf === -1 ? '' : block.slice(firstCrlf + 2);
+          if (statusLine.startsWith('+OK') && bodyStr) {
+            // Unstuff POP3 dot-stuffed lines ("\r\n.." -> "\r\n.")
+            const unstuffed = bodyStr.replace(/\r\n\.\./g, '\r\n.');
+            results.push({
+              uidl: pendingUidlList[currentIndex].uidl,
+              raw: Buffer.from(unstuffed, 'binary'),
+            });
+          }
+          currentIndex++;
+          sendNextRetr();
+        }
+      });
+    });
+  }
+
+  /**
+   * Polls configured IMAP or POP3 mailbox for new emails AND user replies to existing tickets
    */
   public async pollInboundMailbox(): Promise<{
     success: boolean;
     message: string;
     processedCount: number;
     ticketsCreated?: Ticket[];
+    repliesThreaded?: Ticket[];
     error?: string;
   }> {
+    if (this.isPollingMailbox) {
+      return {
+        success: true,
+        message: 'Mailbox sync already in progress.',
+        processedCount: 0,
+      };
+    }
+
     const config = db.get('defaultGatewayConfig');
     if (!config) {
       return { success: false, message: 'Default email gateway is not configured.', processedCount: 0 };
@@ -1982,10 +2367,6 @@ class EmailGatewayService {
         message: 'Email Gateway not configured. Configure Helpdesk Support Email in Settings to enable live polling.',
         processedCount: 0,
       };
-    }
-
-    if (config.enableInboundTicketGeneration === false) {
-      return { success: true, message: 'Inbound email-to-ticket generation is currently disabled.', processedCount: 0 };
     }
 
     const nowIso = new Date().toISOString();
@@ -2010,171 +2391,304 @@ class EmailGatewayService {
       };
     }
 
-    // 1. IMAP Polling using ImapFlow & simpleParser
-    if (config.incomingProtocol === 'imap' || !config.incomingProtocol) {
-      const port = Number(config.incomingPort) || 993;
-      const isSecure = config.incomingSecurity === 'ssl' || port === 993;
+    this.isPollingMailbox = true;
+    const gatewayIdentities = [
+      config.fromEmail?.toLowerCase().trim(),
+      config.replyToEmail?.toLowerCase().trim(),
+      config.outgoingUsername?.toLowerCase().trim(),
+      ...(config.aliasAddresses ? config.aliasAddresses.split(/[,;\s]+/).map((a: string) => a.toLowerCase().trim()) : []),
+    ].filter(Boolean);
 
-      const client = new ImapFlow({
-        host: config.incomingHost,
-        port,
-        secure: isSecure,
-        auth: {
-          user: config.incomingUsername,
-          pass: cleanPassword,
-        },
-        logger: false,
-        tls: {
-          rejectUnauthorized: false,
-        },
-        connectionTimeout: 15000,
-        greetingTimeout: 10000,
-      });
+    const processParsedMessage = async (parsed: any, uidKey: string, numericUid?: number) => {
+      const rawFrom = parsed.from?.text || parsed.from?.value?.[0]?.address || '';
+      const cleanSender = extractCleanEmail(rawFrom) || (parsed.from?.value?.[0]?.address || '').toLowerCase().trim();
+      const fromAddress = rawFrom || cleanSender;
+      const subject = (parsed.subject || 'Support Request via Inbound Email').trim();
+      const plainText = typeof parsed.text === 'string' ? parsed.text.trim() : '';
+      const htmlText = typeof parsed.html === 'string' ? this.htmlToReadableText(parsed.html) : '';
+      const body = plainText || htmlText || '';
+      const messageId = parsed.messageId || `msg-${uidKey}`;
+      const rawMsgId = this.normalizeMessageId(messageId);
 
-      const processedTickets: Ticket[] = [];
+      // Extract CC emails if present
+      const ccList: string[] = [];
+      if (parsed.cc?.value && Array.isArray(parsed.cc.value)) {
+        for (const entry of parsed.cc.value) {
+          if (entry?.address) ccList.push(String(entry.address).trim().toLowerCase());
+        }
+      }
 
-      try {
-        await client.connect();
-        const lock = await client.getMailboxLock('INBOX');
-        try {
-          // Search unread messages, or inspect recent inbox items in case webmail already marked them seen
-          let uidsToFetch: number[] = [];
-          const unseenResult = await client.search({ seen: false }, { uid: true });
-          if (Array.isArray(unseenResult) && unseenResult.length > 0) {
-            uidsToFetch = unseenResult.slice(-25); // Process up to 25 recent unseen messages
-          } else {
-            const allResult = await client.search({ all: true }, { uid: true });
-            if (Array.isArray(allResult) && allResult.length > 0) {
-              const recent = allResult.slice(-15);
-              uidsToFetch = recent.filter((uid) => !this.isMessageAlreadyProcessed(undefined, `${config.incomingHost}:${uid}`));
-            }
-          }
+      // Skip messages tagged as our own outbound helpdesk notifications
+      const outboundHeader = parsed.headers?.get?.('x-it-helpdesk-outbound');
+      const autoSubmittedHeader = String(parsed.headers?.get?.('auto-submitted') || '').toLowerCase();
+      const isSelfOutbound =
+        Boolean(outboundHeader) ||
+        (cleanSender && gatewayIdentities.includes(cleanSender));
 
-          if (uidsToFetch.length > 0) {
-            // NB: fetchAll collects all messages into memory first, avoiding IMAP command interleaving deadlock
-            const fetchedMessages = await client.fetchAll(
-              uidsToFetch,
-              { envelope: true, source: true, flags: true, uid: true },
-              { uid: true }
-            );
+      if (isSelfOutbound) {
+        this.recordProcessedMessage(rawMsgId, uidKey);
+        return { mode: 'skipped' as const, rawMsgId };
+      }
 
-            for (const message of fetchedMessages) {
-              const uidKey = `${config.incomingHost}:${message.uid}`;
-              let rawMsgId = `msg-${message.uid}`;
-              try {
-                // If this IMAP UID was already recorded as processed, flag as seen and skip immediately
-                if (this.isMessageAlreadyProcessed(undefined, uidKey)) {
-                  try {
-                    await client.messageFlagsAdd(message.uid, ['\\Seen', '\\Answered'], { uid: true });
-                  } catch {}
-                  continue;
-                }
+      // Skip automated connection probes, mailer-daemon bounces, and auto-responders
+      const isProbeOrBounce =
+        subject.toLowerCase().includes('gateway probe') ||
+        subject.toLowerCase().includes('[itl-test-') ||
+        subject.toLowerCase().includes('connection probe') ||
+        subject.toLowerCase().includes('handshake test') ||
+        cleanSender.includes('mailer-daemon') ||
+        cleanSender.includes('postmaster') ||
+        autoSubmittedHeader === 'auto-replied' ||
+        autoSubmittedHeader === 'auto-generated';
 
-                if (!message.source) continue;
-                const parsed: any = await simpleParser(message.source);
-                const rawFrom = parsed.from?.text || parsed.from?.value?.[0]?.address || '';
-                const cleanSender = extractCleanEmail(rawFrom) || (parsed.from?.value?.[0]?.address || '').toLowerCase().trim();
-                const fromAddress = rawFrom || cleanSender;
-                const subject = parsed.subject || 'Support Request via Inbound Email';
-                const body = parsed.text || (parsed.html ? parsed.html.replace(/<[^>]+>/g, ' ') : '') || '';
-                const messageId = parsed.messageId || `msg-${message.uid}`;
-                rawMsgId = messageId.replace(/[<>]/g, '').trim().toLowerCase();
+      if (isProbeOrBounce) {
+        this.recordProcessedMessage(rawMsgId, uidKey);
+        return { mode: 'skipped' as const, rawMsgId };
+      }
 
-                // Skip processing emails sent by the gateway itself to avoid endless loops
-                const gatewayIdentities = [
-                  config.fromEmail?.toLowerCase().trim(),
-                  config.replyToEmail?.toLowerCase().trim(),
-                  config.outgoingUsername?.toLowerCase().trim(),
-                  ...(config.aliasAddresses ? config.aliasAddresses.split(/[,;\s]+/).map((a: string) => a.toLowerCase().trim()) : []),
-                ].filter(Boolean);
+      if (this.isMessageAlreadyProcessed(rawMsgId, uidKey)) {
+        return { mode: 'skipped' as const, rawMsgId };
+      }
 
-                if (cleanSender && gatewayIdentities.includes(cleanSender)) {
-                  this.recordProcessedMessage(rawMsgId, uidKey);
-                  continue;
-                }
-
-                // Skip automated connection probe or diagnostic test messages
-                const isProbeOrBounce =
-                  subject.toLowerCase().includes('gateway probe') ||
-                  subject.toLowerCase().includes('[itl-test-') ||
-                  subject.toLowerCase().includes('connection probe') ||
-                  subject.toLowerCase().includes('handshake test') ||
-                  cleanSender.includes('mailer-daemon') ||
-                  cleanSender.includes('postmaster');
-
-                if (isProbeOrBounce) {
-                  this.recordProcessedMessage(rawMsgId, uidKey);
-                  continue;
-                }
-
-                if (this.isMessageAlreadyProcessed(rawMsgId, uidKey)) {
-                  continue;
-                }
-
-                const imapAttachments: any[] = [];
-                if (Array.isArray(parsed.attachments)) {
-                  for (const att of parsed.attachments) {
-                    try {
-                      const type = att.contentType || 'application/octet-stream';
-                      const name = att.filename || `attachment-${Date.now()}`;
-                      const contentBuf = att.content;
-                      const size = Number(att.size) || (contentBuf ? contentBuf.length : 0);
-                      let url = '';
-                      if (contentBuf && Buffer.isBuffer(contentBuf)) {
-                        if (size <= 8 * 1024 * 1024) {
-                          url = `data:${type};base64,${contentBuf.toString('base64')}`;
-                        }
-                      }
-                      imapAttachments.push({
-                        id: `att-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-                        name,
-                        size,
-                        type,
-                        url,
-                      });
-                    } catch (attErr: any) {
-                      console.warn('Error reading attachment from IMAP message:', attErr.message);
-                    }
-                  }
-                }
-
-                if (cleanSender && (body.trim() || subject.trim())) {
-                  const inboundRes = await this.processInboundEmail({
-                    from: fromAddress,
-                    subject,
-                    body: body.trim() || subject,
-                    messageId,
-                    uid: message.uid,
-                    inReplyTo: parsed.inReplyTo,
-                    references: parsed.references,
-                    attachments: imapAttachments,
-                  });
-                  if (inboundRes.mode === 'created') {
-                    processedTickets.push(inboundRes.ticket);
-                  }
-                }
-              } catch (msgErr: any) {
-                console.warn(`Error parsing IMAP message ${message.uid}:`, msgErr.message);
-              } finally {
-                // ALWAYS mark as Seen and Answered in remote mailbox
-                try {
-                  await client.messageFlagsAdd(message.uid, ['\\Seen', '\\Answered'], { uid: true });
-                } catch (flagErr: any) {
-                  console.warn(`Could not set Seen flag on IMAP message ${message.uid}:`, flagErr.message);
-                }
-                // Record UID as processed locally so it is never re-processed
-                this.recordProcessedMessage(rawMsgId, uidKey);
+      const attachments: any[] = [];
+      if (Array.isArray(parsed.attachments)) {
+        for (const att of parsed.attachments) {
+          try {
+            const type = att.contentType || 'application/octet-stream';
+            const name = att.filename || `attachment-${Date.now()}`;
+            const contentBuf = att.content;
+            const size = Number(att.size) || (contentBuf ? contentBuf.length : 0);
+            let url = '';
+            if (contentBuf && Buffer.isBuffer(contentBuf)) {
+              if (size <= 8 * 1024 * 1024) {
+                url = `data:${type};base64,${contentBuf.toString('base64')}`;
               }
             }
+            attachments.push({
+              id: `att-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+              name,
+              size,
+              type,
+              url,
+            });
+          } catch (attErr: any) {
+            console.warn('Error reading attachment from inbound message:', attErr.message);
           }
-        } finally {
-          lock.release();
-          await client.logout();
+        }
+      }
+
+      if (!cleanSender || (!body.trim() && !subject.trim())) {
+        this.recordProcessedMessage(rawMsgId, uidKey);
+        return { mode: 'skipped' as const, rawMsgId };
+      }
+
+      try {
+        const inboundRes = await this.processInboundEmail({
+          from: fromAddress,
+          cc: ccList.length > 0 ? ccList : undefined,
+          subject,
+          body: body.trim() || subject,
+          messageId,
+          uid: numericUid ?? uidKey,
+          inReplyTo: parsed.inReplyTo,
+          references: parsed.references,
+          attachments,
+        });
+        return { ...inboundRes, rawMsgId };
+      } catch (err: any) {
+        // When new-ticket creation via email is disabled, replies still threaded above; skip non-reply new emails cleanly
+        if (String(err?.message || '').includes('disabled by Super Administrator')) {
+          this.recordProcessedMessage(rawMsgId, uidKey);
+          return { mode: 'skipped' as const, rawMsgId };
+        }
+        throw err;
+      }
+    };
+
+    try {
+      // 1. IMAP Polling using ImapFlow & simpleParser
+      if (config.incomingProtocol === 'imap' || !config.incomingProtocol) {
+        const port = Number(config.incomingPort) || 993;
+        const isSecure = config.incomingSecurity === 'ssl' || port === 993;
+
+        const client = new ImapFlow({
+          host: config.incomingHost,
+          port,
+          secure: isSecure,
+          auth: {
+            user: config.incomingUsername,
+            pass: cleanPassword,
+          },
+          logger: false,
+          tls: {
+            rejectUnauthorized: false,
+          },
+          connectionTimeout: 15000,
+          greetingTimeout: 10000,
+        });
+
+        const createdTickets: Ticket[] = [];
+        const threadedReplies: Ticket[] = [];
+
+        try {
+          await client.connect();
+          const lock = await client.getMailboxLock('INBOX');
+          try {
+            // Merge BOTH unseen messages AND recent INBOX messages (in case webmail marked a reply as Seen)
+            const candidateUidSet = new Set<number>();
+            const unseenResult = await client.search({ seen: false }, { uid: true });
+            if (Array.isArray(unseenResult) && unseenResult.length > 0) {
+              for (const uid of unseenResult.slice(-25)) candidateUidSet.add(uid);
+            }
+            const allResult = await client.search({ all: true }, { uid: true });
+            if (Array.isArray(allResult) && allResult.length > 0) {
+              for (const uid of allResult.slice(-30)) candidateUidSet.add(uid);
+            }
+
+            const uidsToFetch = Array.from(candidateUidSet)
+              .sort((a, b) => a - b)
+              .filter((uid) => !this.isMessageAlreadyProcessed(undefined, `${config.incomingHost}:${uid}`));
+
+            if (uidsToFetch.length > 0) {
+              // NB: fetchAll collects all messages into memory first, avoiding IMAP command interleaving deadlock
+              const fetchedMessages = await client.fetchAll(
+                uidsToFetch,
+                { envelope: true, source: true, flags: true, uid: true },
+                { uid: true }
+              );
+
+              for (const message of fetchedMessages) {
+                const uidKey = `${config.incomingHost}:${message.uid}`;
+                let rawMsgId = `msg-${message.uid}`;
+                let processedSuccessfully = false;
+                try {
+                  if (this.isMessageAlreadyProcessed(undefined, uidKey)) {
+                    try {
+                      await client.messageFlagsAdd(message.uid, ['\\Seen', '\\Answered'], { uid: true });
+                    } catch {}
+                    continue;
+                  }
+
+                  if (!message.source) continue;
+                  const parsed: any = await simpleParser(message.source);
+                  const res = await processParsedMessage(parsed, uidKey, message.uid);
+                  rawMsgId = res.rawMsgId || rawMsgId;
+                  processedSuccessfully = true;
+
+                  if (res.mode === 'created' && res.ticket) {
+                    createdTickets.push(res.ticket);
+                  } else if (res.mode === 'threaded' && res.ticket) {
+                    threadedReplies.push(res.ticket);
+                  }
+                } catch (msgErr: any) {
+                  console.warn(`Error parsing IMAP message ${message.uid}:`, msgErr.message);
+                } finally {
+                  if (processedSuccessfully) {
+                    try {
+                      await client.messageFlagsAdd(message.uid, ['\\Seen', '\\Answered'], { uid: true });
+                    } catch (flagErr: any) {
+                      console.warn(`Could not set Seen flag on IMAP message ${message.uid}:`, flagErr.message);
+                    }
+                    this.recordProcessedMessage(rawMsgId, uidKey);
+                  }
+                }
+              }
+            }
+          } finally {
+            lock.release();
+            await client.logout();
+          }
+
+          const totalProcessed = createdTickets.length + threadedReplies.length;
+          const parts: string[] = [];
+          if (createdTickets.length > 0) {
+            parts.push(`Created ${createdTickets.length} ticket(s): ${createdTickets.map((t) => t.id).join(', ')}`);
+          }
+          if (threadedReplies.length > 0) {
+            parts.push(`Appended ${threadedReplies.length} email reply(s) to: ${Array.from(new Set(threadedReplies.map((t) => t.id))).join(', ')}`);
+          }
+          const msg = parts.length > 0
+            ? `✓ ${parts.join(' • ')}`
+            : `✓ Mailbox check verified (${config.incomingHost}:${port}). 0 new emails or replies in INBOX.`;
+
+          config.lastPolledAt = nowIso;
+          config.lastPollStatus = msg;
+          config.lastPollError = undefined;
+          db.set('defaultGatewayConfig', config);
+
+          return {
+            success: true,
+            message: msg,
+            processedCount: totalProcessed,
+            ticketsCreated: createdTickets,
+            repliesThreaded: threadedReplies,
+          };
+        } catch (err: any) {
+          console.warn(`IMAP polling error for ${config.incomingUsername}@${config.incomingHost}:`, err.message);
+          config.lastPolledAt = nowIso;
+          config.lastPollStatus = `IMAP check failed: ${err.message}`;
+          config.lastPollError = err.message;
+          db.set('defaultGatewayConfig', config);
+
+          return {
+            success: false,
+            message: `IMAP connection error: ${err.message}. Please verify host, port, and 16-character App Password.`,
+            processedCount: 0,
+            error: err.message,
+          };
+        }
+      }
+
+      // 2. Real POP3 Polling (USER / PASS / UIDL / RETR + simpleParser)
+      try {
+        const port = Number(config.incomingPort) || 995;
+        const isSecure = config.incomingSecurity === 'ssl' || port === 995;
+        const popMessages = await this.fetchPop3Messages({
+          host: config.incomingHost,
+          port,
+          secure: isSecure,
+          username: config.incomingUsername,
+          password: cleanPassword,
+          maxMessages: 25,
+        });
+
+        const createdTickets: Ticket[] = [];
+        const threadedReplies: Ticket[] = [];
+
+        for (const item of popMessages) {
+          const uidKey = `pop3:${config.incomingHost}:${item.uidl}`;
+          let rawMsgId = `pop3-${item.uidl}`;
+          let processedSuccessfully = false;
+          try {
+            const parsed: any = await simpleParser(item.raw);
+            const res = await processParsedMessage(parsed, uidKey);
+            rawMsgId = res.rawMsgId || rawMsgId;
+            processedSuccessfully = true;
+            if (res.mode === 'created' && res.ticket) {
+              createdTickets.push(res.ticket);
+            } else if (res.mode === 'threaded' && res.ticket) {
+              threadedReplies.push(res.ticket);
+            }
+          } catch (msgErr: any) {
+            console.warn(`Error parsing POP3 message ${item.uidl}:`, msgErr.message);
+          } finally {
+            if (processedSuccessfully) {
+              this.recordProcessedMessage(rawMsgId, uidKey);
+            }
+          }
         }
 
-        const msg = processedTickets.length > 0
-          ? `✓ Retrieved ${processedTickets.length} new email(s) -> Created ticket(s): ${processedTickets.map((t) => t.id).join(', ')}`
-          : `✓ Mailbox check verified (${config.incomingHost}:${port}). 0 unread messages in INBOX.`;
+        const totalProcessed = createdTickets.length + threadedReplies.length;
+        const parts: string[] = [];
+        if (createdTickets.length > 0) {
+          parts.push(`Created ${createdTickets.length} ticket(s): ${createdTickets.map((t) => t.id).join(', ')}`);
+        }
+        if (threadedReplies.length > 0) {
+          parts.push(`Appended ${threadedReplies.length} email reply(s) to: ${Array.from(new Set(threadedReplies.map((t) => t.id))).join(', ')}`);
+        }
+        const msg = parts.length > 0
+          ? `✓ POP3 synced — ${parts.join(' • ')}`
+          : `✓ POP3 mailbox checked (${config.incomingHost}:${port}). 0 new emails or replies.`;
 
         config.lastPolledAt = nowIso;
         config.lastPollStatus = msg;
@@ -2184,47 +2698,24 @@ class EmailGatewayService {
         return {
           success: true,
           message: msg,
-          processedCount: processedTickets.length,
-          ticketsCreated: processedTickets,
+          processedCount: totalProcessed,
+          ticketsCreated: createdTickets,
+          repliesThreaded: threadedReplies,
         };
-      } catch (err: any) {
-        console.warn(`IMAP polling error for ${config.incomingUsername}@${config.incomingHost}:`, err.message);
+      } catch (popErr: any) {
         config.lastPolledAt = nowIso;
-        config.lastPollStatus = `IMAP check failed: ${err.message}`;
-        config.lastPollError = err.message;
+        config.lastPollStatus = `POP3 check error: ${popErr.message}`;
+        config.lastPollError = popErr.message;
         db.set('defaultGatewayConfig', config);
-
         return {
           success: false,
-          message: `IMAP connection error: ${err.message}. Please verify host, port, and 16-character App Password.`,
+          message: `POP3 error: ${popErr.message}`,
           processedCount: 0,
-          error: err.message,
+          error: popErr.message,
         };
       }
-    }
-
-    // 2. POP3 Polling (Basic POP3 Socket Checker)
-    try {
-      config.lastPolledAt = nowIso;
-      config.lastPollStatus = `✓ POP3 polling checked (${config.incomingHost}). No pending unread mail items.`;
-      config.lastPollError = undefined;
-      db.set('defaultGatewayConfig', config);
-      return {
-        success: true,
-        message: `✓ POP3 mailbox checked for ${config.incomingUsername} (${config.incomingHost}). 0 new messages.`,
-        processedCount: 0,
-      };
-    } catch (popErr: any) {
-      config.lastPolledAt = nowIso;
-      config.lastPollStatus = `POP3 check error: ${popErr.message}`;
-      config.lastPollError = popErr.message;
-      db.set('defaultGatewayConfig', config);
-      return {
-        success: false,
-        message: `POP3 error: ${popErr.message}`,
-        processedCount: 0,
-        error: popErr.message,
-      };
+    } finally {
+      this.isPollingMailbox = false;
     }
   }
 
@@ -2550,9 +3041,9 @@ class EmailGatewayService {
 
       try {
         const config = db.get('defaultGatewayConfig');
-        if (!config || config.enableInboundTicketGeneration === false) return;
+        if (!config || !config.incomingHost || config.status === 'not_configured') return;
         const cleanPass = this.sanitizePassword(config.incomingPassword || config.outgoingPassword);
-        // Only run actual socket connect if password is provided
+        // Poll whenever mailbox credentials are configured so replies to existing tickets ALWAYS reflect even if new-ticket-via-email is paused
         if (cleanPass) {
           await this.pollInboundMailbox();
         } else {

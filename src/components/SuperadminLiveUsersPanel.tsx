@@ -18,6 +18,7 @@ import {
   CheckCircle2,
   AlertTriangle,
   Sparkles,
+  ArrowUpDown,
 } from 'lucide-react';
 import { LiveUserPresence, LiveUsersMonitorResponse, UserRole } from '../types';
 import { api } from '../services/api';
@@ -152,6 +153,7 @@ export const SuperadminLiveUsersPanel: React.FC<SuperadminLiveUsersPanelProps> =
 
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline' | 'never'>('all');
   const [roleFilter, setRoleFilter] = useState<string>('all');
+  const [loginSort, setLoginSort] = useState<'default' | 'newest' | 'oldest'>('default');
   const [searchQuery, setSearchQuery] = useState('');
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [clockOffsetMs, setClockOffsetMs] = useState<number>(0);
@@ -235,7 +237,7 @@ export const SuperadminLiveUsersPanel: React.FC<SuperadminLiveUsersPanelProps> =
   const filteredUsers = useMemo(() => {
     const list = data?.users || [];
     const q = searchQuery.trim().toLowerCase();
-    return list.filter((u) => {
+    const filtered = list.filter((u) => {
       if (statusFilter === 'online' && !u.isOnline) return false;
       if (statusFilter === 'offline' && (u.isOnline || !u.offlineSince)) return false;
       if (statusFilter === 'never' && (u.isOnline || Boolean(u.offlineSince))) return false;
@@ -258,7 +260,28 @@ export const SuperadminLiveUsersPanel: React.FC<SuperadminLiveUsersPanelProps> =
       }
       return true;
     });
-  }, [data, statusFilter, roleFilter, searchQuery]);
+
+    if (loginSort === 'default') return filtered;
+
+    const getLoginTs = (u: LiveUserPresence): number | null => {
+      if (!u.lastLoginAt) return null;
+      const ts = Date.parse(u.lastLoginAt);
+      return Number.isFinite(ts) ? ts : null;
+    };
+
+    return [...filtered].sort((a, b) => {
+      const tsA = getLoginTs(a);
+      const tsB = getLoginTs(b);
+      // Users with a recorded login always appear ahead of "Never Logged In" so both Newest and Oldest highlight real logins first
+      if (tsA !== null && tsB === null) return -1;
+      if (tsA === null && tsB !== null) return 1;
+      if (tsA === null && tsB === null) return a.name.localeCompare(b.name);
+      if (tsA !== tsB) {
+        return loginSort === 'oldest' ? tsA! - tsB! : tsB! - tsA!;
+      }
+      return a.name.localeCompare(b.name);
+    });
+  }, [data, statusFilter, roleFilter, loginSort, searchQuery]);
 
   const summary = data?.summary || {
     totalUsers: 0,
@@ -549,6 +572,21 @@ export const SuperadminLiveUsersPanel: React.FC<SuperadminLiveUsersPanelProps> =
             <option value="auditor">Auditors</option>
             <option value="requester">End Users</option>
           </select>
+
+          <div className="relative flex items-center">
+            <ArrowUpDown className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400 absolute left-2.5 pointer-events-none" />
+            <select
+              value={loginSort}
+              onChange={(e) => setLoginSort(e.target.value as 'default' | 'newest' | 'oldest')}
+              aria-label="Sort users by login time"
+              title="Sort users by Last Login time"
+              className="pl-8 pr-3 py-2 text-xs font-bold neu-select bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-xl text-slate-800 dark:text-slate-200 cursor-pointer"
+            >
+              <option value="default">Sort: Online First</option>
+              <option value="newest">Login: Newest First</option>
+              <option value="oldest">Login: Oldest First</option>
+            </select>
+          </div>
         </div>
       </div>
 

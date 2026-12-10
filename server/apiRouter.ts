@@ -5216,7 +5216,9 @@ apiRouter.post('/email/default-gateway/poll', async (req: Request, res: Response
       body: req.body.body,
       cc: req.body.cc,
       managerEmail: req.body.managerEmail,
-      messageId: req.body.messageId,
+      messageId: req.body.messageId || req.body['Message-Id'] || req.body['message-id'],
+      inReplyTo: req.body.inReplyTo || req.body['In-Reply-To'] || req.body['in-reply-to'],
+      references: req.body.references || req.body['References'] || req.body['references'],
       attachments: req.body.attachments || req.body.files || [],
     });
     const actionMsg =
@@ -5231,7 +5233,7 @@ apiRouter.post('/email/default-gateway/poll', async (req: Request, res: Response
       message: `Processed email from ${req.body.from} -> ${actionMsg}`,
       result: inboundRes,
       polledAt: new Date().toISOString(),
-      processedCount: inboundRes.mode === 'created' ? 1 : 0,
+      processedCount: inboundRes.mode === 'created' || inboundRes.mode === 'threaded' ? 1 : 0,
     });
   }
 
@@ -5247,7 +5249,8 @@ apiRouter.post('/email/default-gateway/poll', async (req: Request, res: Response
 apiRouter.post(['/email/inbound', '/email/webhook'], async (req: Request, res: Response) => {
   const from = req.body.from || req.body.sender || req.body['envelope[from]'];
   const subject = req.body.subject || req.body.title || 'Support Request via Inbound Email';
-  const body = req.body.body || req.body.text || req.body.html || req.body['stripped-text'] || req.body['body-plain'] || '';
+  const rawBody = req.body.body || req.body.text || req.body['stripped-text'] || req.body['body-plain'] || '';
+  const body = rawBody || (req.body.html ? emailService.htmlToReadableText(String(req.body.html)) : '');
   const cc = req.body.cc || req.body.ccList;
   const managerEmail = req.body.managerEmail;
 
@@ -5277,11 +5280,14 @@ apiRouter.post(['/email/inbound', '/email/webhook'], async (req: Request, res: R
   const orgSettings = (orgs[0]?.systemSettings || {}) as Record<string, any>;
   const isEmailTicketEnabled = gwConfig?.enableInboundTicketGeneration !== false && orgSettings.enableInboundTicketGeneration !== false;
   const isThreadedReply = Boolean(
-    String(subject).match(/(?:\[|\b)(ITL-\d+)(?:\]|\b)/i) ||
+    String(subject).match(/(?:\[|\b|#)(ITL-\d+)(?:\]|\b)/i) ||
+    /^((re|aw|sv|res)\s*:)/i.test(String(subject).trim()) ||
     req.body.inReplyTo ||
     req.body['In-Reply-To'] ||
+    req.body['in-reply-to'] ||
     req.body.references ||
-    req.body['References']
+    req.body['References'] ||
+    req.body['references']
   );
 
   if (!isEmailTicketEnabled && !isThreadedReply) {

@@ -225,6 +225,8 @@ export interface Ticket {
   hasRequesterReply?: boolean;
   lastReplyBy?: 'requester' | 'technician' | 'system';
   lastReplyAt?: string;
+  emailMessageId?: string;
+  emailThreadMessageIds?: string[];
   
   requesterId: string;
   requesterName: string;

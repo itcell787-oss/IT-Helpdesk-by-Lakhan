@@ -3214,6 +3214,65 @@ async function runTestSuite() {
         'Team Manager is blocked (403) from custom ticket form field mutations while able to update own profile',
         mgrCreateCfRes.status === 403 && mgrSelfProfileRes.status === 200
       );
+
+      // 5. Email Reply Threading & Reflection Tests (In-Reply-To, Re: on resolved ticket, multi-line Gmail quote & HTML-only webhook)
+      const origMsgId = `<orig-thread-${Date.now()}@gmail.com>`;
+      const createdViaEmail = await emailService.processInboundEmail({
+        from: 'replytester@example.com',
+        subject: 'Outlook Calendar Sync Issue',
+        body: 'My Outlook calendar is not syncing meetings since morning.',
+        messageId: origMsgId,
+      });
+      assert(
+        'Email-created ticket persists original emailMessageId and emailThreadMessageIds for restart-safe reply matching',
+        createdViaEmail.mode === 'created' &&
+          Boolean(createdViaEmail.ticket.emailMessageId) &&
+          Array.isArray(createdViaEmail.ticket.emailThreadMessageIds) &&
+          createdViaEmail.ticket.emailThreadMessageIds.includes(emailService.normalizeMessageId(origMsgId))
+      );
+
+      // Reply directly to own original email (NO [ITL-xxx] in subject, ONLY In-Reply-To header + multi-line Gmail quote)
+      const replyViaInReplyTo = await emailService.processInboundEmail({
+        from: 'replytester@example.com',
+        subject: 'Re: Outlook Calendar Sync Issue',
+        body: 'Here is the extra screenshot info.\n\nOn Wed, Dec 9, 2026 at 10:15 PM IT Helpdesk <support@example.com>\nwrote:\n> My Outlook calendar is not syncing meetings since morning.',
+        messageId: `<reply-1-${Date.now()}@gmail.com>`,
+        inReplyTo: origMsgId,
+      });
+      assert(
+        'Email reply without [ITL-xxx] in subject threads via persisted In-Reply-To and strips multi-line Gmail quote',
+        replyViaInReplyTo.mode === 'threaded' &&
+          replyViaInReplyTo.ticket.id === createdViaEmail.ticket.id &&
+          replyViaInReplyTo.comment?.content === 'Here is the extra screenshot info.'
+      );
+
+      // Resolve the ticket, then reply via email with "Re: Support Ticket Created: ..." and NO [ITL-xxx] and NO In-Reply-To
+      const allTix = db.get('tickets');
+      const resolvedTarget = allTix.find((t) => t.id === createdViaEmail.ticket.id);
+      if (resolvedTarget) {
+        resolvedTarget.status = 'resolved';
+        db.set('tickets', allTix);
+      }
+      const replyReopenHtmlRes = await fetch(`${baseUrl}/api/email/inbound`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          from: 'replytester@example.com',
+          subject: 'Re: Support Ticket Created: Outlook Calendar Sync Issue',
+          html: '<style>.sig{color:gray}</style><div>Issue came back after reboot.<br/>Please check again.</div>',
+          messageId: `<reply-2-${Date.now()}@gmail.com>`,
+        }),
+      });
+      const replyReopenJson = (await replyReopenHtmlRes.json()) as any;
+      assert(
+        'HTML-only email reply to resolved ticket matches normalized subject, appends clean comment, and auto-reopens ticket',
+        replyReopenHtmlRes.status === 200 &&
+          replyReopenJson?.mode === 'threaded' &&
+          replyReopenJson?.ticket?.id === createdViaEmail.ticket.id &&
+          replyReopenJson?.ticket?.status === 'open' &&
+          String(replyReopenJson?.comment?.content || '').includes('Issue came back after reboot.') &&
+          !String(replyReopenJson?.comment?.content || '').includes('.sig')
+      );
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
