@@ -637,8 +637,18 @@ export interface TechnicianAttendanceSession {
   totalWorkSeconds: number; // Net working seconds excluding breaks
   totalBreakSeconds: number; // Total break seconds
   assignedWorkHours: number; // Custom daily work hours assigned by Super Admin
-  overtimeSeconds: number; // Net work seconds above assignedWorkHours * 3600
+  overtimeSeconds: number; // Net work seconds above assignedWorkHours * 3600 (capped at 6h/day)
   notes?: string;
+  overtimeCapExceeded?: boolean;
+  autoStoppedAt?: string;
+  regularizationRequired?: boolean;
+  regularizationStatus?: 'pending' | 'submitted' | 'approved' | 'rejected';
+  regularizationReason?: string;
+  regularizedStopTime?: string;
+  regularizedAt?: string;
+  regularizationReviewedBy?: string;
+  regularizationReviewedAt?: string;
+  regularizationReviewNote?: string;
   updatedAt: string;
 }
 
@@ -692,6 +702,9 @@ export interface DailyAttendanceBreakdownRow {
   isOvertime: boolean;
   status: 'working' | 'on_break' | 'stopped';
   notes?: string;
+  overtimeCapExceeded?: boolean;
+  regularizationStatus?: 'pending' | 'submitted' | 'approved' | 'rejected';
+  regularizationReason?: string;
 }
 
 export interface TechnicianAttendanceOverviewItem {
@@ -708,6 +721,8 @@ export interface TechnicianAttendanceOverviewItem {
   activeSession: TechnicianAttendanceSession | null;
   sessions: TechnicianAttendanceSession[];
   dailyBreakdown?: DailyAttendanceBreakdownRow[];
+  pendingRegularizations?: TechnicianAttendanceSession[];
+  regularizationHistory?: TechnicianAttendanceSession[];
   daysWorked: number;
   firstClockIn?: string;
   lastClockOut?: string;

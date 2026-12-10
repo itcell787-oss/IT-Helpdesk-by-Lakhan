@@ -34,11 +34,18 @@ import {
 import {
   AttendanceReportSchedule,
   TechnicianAttendanceOverviewItem,
+  TechnicianAttendanceSession,
   TechnicianAssignedTask,
   User,
 } from '../types';
 import { api } from '../services/api';
-import { formatHMS, formatHM, isUserAttendanceEligible } from './TechnicianShiftTimer';
+import {
+  formatHMS,
+  formatHM,
+  isUserAttendanceEligible,
+  MAX_OVERTIME_HOURS_PER_DAY,
+  MAX_OVERTIME_SECONDS_PER_DAY,
+} from './TechnicianShiftTimer';
 
 interface SuperadminAttendancePanelProps {
   users?: User[];
@@ -118,6 +125,10 @@ export const SuperadminAttendancePanel: React.FC<SuperadminAttendancePanelProps>
   const [enrollWorkHours, setEnrollWorkHours] = useState('8');
   const [enrollShiftLabel, setEnrollShiftLabel] = useState('');
   const [enrollingUser, setEnrollingUser] = useState(false);
+
+  // Overtime Cap (>6h) Regularization review controls
+  const [reviewingRegId, setReviewingRegId] = useState<string | null>(null);
+  const [regReviewNotes, setRegReviewNotes] = useState<Record<string, string>>({});
 
   // Email Scheduler state
   const [schedule, setSchedule] = useState<AttendanceReportSchedule>({
@@ -280,16 +291,22 @@ export const SuperadminAttendancePanel: React.FC<SuperadminAttendancePanelProps>
       breakSec += deltaSeconds;
     }
 
-    // Add live overtime delta only if today/current period
+    // Add live overtime delta only if today/current period (hard-capped at 6h/day OT)
     const dailyTargetSec = Math.round((item.assignedWorkHoursPerDay || 8) * 3600);
     let otSec = item.overtimeSeconds;
     if (item.currentStatus === 'working' && item.activeSession) {
       const activeWorkLive = item.activeSession.totalWorkSeconds + deltaSeconds;
       if (activeWorkLive > dailyTargetSec) {
-        const extraFromActive = activeWorkLive - dailyTargetSec;
-        const previousActiveOt = Math.max(0, item.activeSession.totalWorkSeconds - dailyTargetSec);
+        const extraFromActive = Math.min(MAX_OVERTIME_SECONDS_PER_DAY, activeWorkLive - dailyTargetSec);
+        const previousActiveOt = Math.min(
+          MAX_OVERTIME_SECONDS_PER_DAY,
+          Math.max(0, item.activeSession.totalWorkSeconds - dailyTargetSec)
+        );
         otSec = Math.max(0, item.overtimeSeconds - previousActiveOt + extraFromActive);
       }
+    }
+    if (period === 'daily') {
+      otSec = Math.min(MAX_OVERTIME_SECONDS_PER_DAY, otSec);
     }
 
     return {
@@ -299,6 +316,49 @@ export const SuperadminAttendancePanel: React.FC<SuperadminAttendancePanelProps>
       isOvertime: otSec > 0,
     };
   };
+
+  const handleReviewRegularization = async (sessionId: string, decision: 'approved' | 'rejected') => {
+    setReviewingRegId(sessionId);
+    try {
+      const note = (regReviewNotes[sessionId] || '').trim() || undefined;
+      const res = await api.reviewAttendanceRegularization(sessionId, decision, note);
+      showBanner(
+        'success',
+        res.message ||
+          (decision === 'approved'
+            ? 'Attendance regularization approved.'
+            : 'Regularization returned to technician for resubmission.')
+      );
+      setRegReviewNotes((prev) => {
+        const next = { ...prev };
+        delete next[sessionId];
+        return next;
+      });
+      await fetchOverview();
+    } catch (err: any) {
+      showBanner('error', err.message || 'Failed to review regularization');
+    } finally {
+      setReviewingRegId(null);
+    }
+  };
+
+  const allRegularizations: Array<{ tech: TechnicianAttendanceOverviewItem; session: TechnicianAttendanceSession }> = (() => {
+    const byId = new Map<string, { tech: TechnicianAttendanceOverviewItem; session: TechnicianAttendanceSession }>();
+    for (const tech of overview?.technicians || []) {
+      for (const s of tech.pendingRegularizations || []) {
+        byId.set(s.id, { tech, session: s });
+      }
+      for (const s of tech.regularizationHistory || []) {
+        if (!byId.has(s.id)) byId.set(s.id, { tech, session: s });
+      }
+    }
+    const rank = (st?: string) => (st === 'submitted' ? 0 : st === 'pending' ? 1 : st === 'rejected' ? 2 : 3);
+    return Array.from(byId.values()).sort((a, b) => {
+      const rDiff = rank(a.session.regularizationStatus) - rank(b.session.regularizationStatus);
+      if (rDiff !== 0) return rDiff;
+      return b.session.startTime.localeCompare(a.session.startTime);
+    });
+  })();
 
   const handleSaveCustomHours = async (techId: string) => {
     const parsed = Number(editWorkHours);
@@ -847,7 +907,7 @@ export const SuperadminAttendancePanel: React.FC<SuperadminAttendancePanelProps>
             {liveTotals.ot > 0 ? `+${formatHM(liveTotals.ot)}` : '0m'}
           </div>
           <div className="text-[10px] text-slate-500 dark:text-slate-400">
-            {liveTotals.otCount} staff exceeded target
+            {liveTotals.otCount} staff exceeded target · Max {MAX_OVERTIME_HOURS_PER_DAY}h/day cap
           </div>
         </div>
 
@@ -963,6 +1023,137 @@ export const SuperadminAttendancePanel: React.FC<SuperadminAttendancePanelProps>
           </button>
         </div>
       </div>
+
+      {/* Overtime Cap (>6h) & Attendance Regularizations Queue */}
+      {allRegularizations.length > 0 && (
+        <div className="neu-flat rounded-2xl border border-amber-500/40 overflow-hidden shadow-lg">
+          <div className="px-5 py-3.5 bg-amber-500/10 border-b border-amber-500/20 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+              <div>
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-900 dark:text-white">
+                  Overtime Cap ({MAX_OVERTIME_HOURS_PER_DAY}h Max) &amp; Shift Regularizations
+                </h3>
+                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  Shifts exceeding {MAX_OVERTIME_HOURS_PER_DAY}h overtime are automatically stopped as forgotten timers and require technician regularization with a reason on next login.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 text-[10px] font-mono font-bold">
+              <span className="px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-800 dark:text-amber-200 border border-amber-500/40">
+                {allRegularizations.filter((r) => r.session.regularizationStatus === 'submitted').length} Submitted
+              </span>
+              <span className="px-2 py-0.5 rounded-md bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30">
+                {allRegularizations.filter((r) => r.session.regularizationStatus === 'pending' || r.session.regularizationStatus === 'rejected').length} Pending Tech
+              </span>
+            </div>
+          </div>
+
+          <div className="divide-y divide-slate-200 dark:divide-white/10 max-h-96 overflow-y-auto">
+            {allRegularizations.map(({ tech, session }) => {
+              const st = session.regularizationStatus || 'pending';
+              const isBusy = reviewingRegId === session.id;
+              return (
+                <div key={session.id} className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                  <div className="space-y-1.5 min-w-0 flex-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-xs font-extrabold text-slate-900 dark:text-white">
+                        {tech.technicianName}
+                      </span>
+                      <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                        {tech.employeeCode || tech.technicianId} · Shift {session.date}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase font-mono border ${
+                          st === 'approved'
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                            : st === 'submitted'
+                              ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30'
+                              : st === 'rejected'
+                                ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30'
+                                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                        }`}
+                      >
+                        {st === 'approved'
+                          ? 'Approved'
+                          : st === 'submitted'
+                            ? 'Submitted · Awaiting Review'
+                            : st === 'rejected'
+                              ? 'Re-submit Requested'
+                              : 'Pending Next Login'}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                      <span>
+                        In: <strong>{new Date(session.startTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</strong>
+                      </span>
+                      <span>
+                        Out: <strong>{session.stopTime ? new Date(session.stopTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—'}</strong>
+                      </span>
+                      <span>
+                        Work: <strong className="text-cyan-700 dark:text-cyan-400">{formatHM(session.totalWorkSeconds)}</strong>
+                      </span>
+                      <span>
+                        OT: <strong className="text-rose-600 dark:text-rose-400">+{formatHM(session.overtimeSeconds)}</strong>
+                      </span>
+                    </div>
+
+                    {session.regularizationReason ? (
+                      <div className="p-2 rounded-lg bg-slate-100 dark:bg-slate-900/70 border border-slate-200 dark:border-white/10 text-xs text-slate-700 dark:text-slate-200">
+                        <strong className="text-slate-900 dark:text-white">Technician Reason:</strong>{' '}
+                        {session.regularizationReason}
+                      </div>
+                    ) : (
+                      <div className="text-[11px] italic text-amber-700 dark:text-amber-300">
+                        Auto-stopped at 6h OT limit — waiting for technician to regularize on next login.
+                      </div>
+                    )}
+
+                    {session.regularizationReviewNote && (
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        <strong>Admin Note ({session.regularizationReviewedBy || 'Admin'}):</strong> {session.regularizationReviewNote}
+                      </div>
+                    )}
+                  </div>
+
+                  {st === 'submitted' && (
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
+                      <input
+                        type="text"
+                        value={regReviewNotes[session.id] || ''}
+                        onChange={(e) =>
+                          setRegReviewNotes((prev) => ({ ...prev, [session.id]: e.target.value }))
+                        }
+                        placeholder="Optional review note..."
+                        className="px-2.5 py-1.5 text-xs neu-input rounded-lg focus:outline-none sm:w-48"
+                      />
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleReviewRegularization(session.id, 'approved')}
+                          className="px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer disabled:opacity-50"
+                        >
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => handleReviewRegularization(session.id, 'rejected')}
+                          className="px-3 py-1.5 rounded-lg text-xs font-bold bg-rose-500/15 hover:bg-rose-500/25 text-rose-700 dark:text-rose-300 border border-rose-500/30 cursor-pointer disabled:opacity-50"
+                        >
+                          Re-submit
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Main Staff & Technician Working Time, Custom Work Hours & Overtime Monitor */}
       <div className="neu-flat rounded-2xl border border-slate-200 dark:border-white/10 overflow-hidden shadow-xl">
@@ -2044,10 +2235,30 @@ export const SuperadminAttendancePanel: React.FC<SuperadminAttendancePanelProps>
                         )}
                       </td>
                       <td className="py-3 px-3 font-semibold capitalize text-slate-700 dark:text-slate-300">
-                        {day.status.replace(/_/g, ' ')}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span>{day.status.replace(/_/g, ' ')}</span>
+                          {(day.overtimeCapExceeded || day.regularizationStatus) && (
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase font-mono border ${
+                                day.regularizationStatus === 'approved'
+                                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                                  : day.regularizationStatus === 'submitted'
+                                    ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30'
+                                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                              }`}
+                              title={day.regularizationReason || 'Overtime exceeded 6h daily cap'}
+                            >
+                              {day.regularizationStatus === 'approved'
+                                ? 'Regularized'
+                                : day.regularizationStatus === 'submitted'
+                                  ? 'Reg. Submitted'
+                                  : 'Reg. Pending'}
+                            </span>
+                          )}
+                        </div>
                       </td>
-                      <td className="py-3 px-4 text-[11px] text-slate-500 dark:text-slate-400 max-w-[220px] truncate">
-                        {day.notes || '—'}
+                      <td className="py-3 px-4 text-[11px] text-slate-500 dark:text-slate-400 max-w-[220px] truncate" title={day.regularizationReason || day.notes || ''}>
+                        {day.regularizationReason ? `Reg: ${day.regularizationReason}` : day.notes || '—'}
                       </td>
                     </tr>
                   ))

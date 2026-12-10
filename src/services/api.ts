@@ -994,10 +994,13 @@ export const api = {
     todaySessions: TechnicianAttendanceSession[];
     assignedWorkHoursPerDay: number;
     assignedShiftLabel?: string;
+    maxOvertimeHoursPerDay?: number;
     totalWorkSecondsToday: number;
     totalBreakSecondsToday: number;
     overtimeSecondsToday: number;
     isOvertime: boolean;
+    pendingRegularizations?: TechnicianAttendanceSession[];
+    needsRegularization?: boolean;
     needsFirstLoginStart: boolean;
   }> {
     const qs = date ? `?date=${encodeURIComponent(date)}` : '';
@@ -1029,6 +1032,28 @@ export const api = {
     return request('/api/attendance/break/stop', {
       method: 'POST',
       body: JSON.stringify({}),
+    });
+  },
+
+  async submitAttendanceRegularization(payload: {
+    sessionId: string;
+    actualStopTime: string;
+    reason: string;
+  }): Promise<{ success: boolean; message?: string; session: TechnicianAttendanceSession; status: any }> {
+    return request('/api/attendance/regularize', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async reviewAttendanceRegularization(
+    sessionId: string,
+    decision: 'approved' | 'rejected',
+    reviewNote?: string
+  ): Promise<{ success: boolean; message?: string; session: TechnicianAttendanceSession }> {
+    return request(`/api/attendance/regularizations/${encodeURIComponent(sessionId)}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, reviewNote }),
     });
   },
 

@@ -3273,6 +3273,153 @@ async function runTestSuite() {
           String(replyReopenJson?.comment?.content || '').includes('Issue came back after reboot.') &&
           !String(replyReopenJson?.comment?.content || '').includes('.sig')
       );
+
+      // --- 6-Hour Daily Overtime Cap & Forgotten-Timer Next-Login Regularization ---
+      const allUsersForOt = db.get('users');
+      const techUser = allUsersForOt.find((u) => u.role === 'technician');
+      assert('Seeded technician exists for 6h OT cap test', Boolean(techUser));
+      if (techUser) {
+        const assignedHrs = techUser.assignedWorkHoursPerDay || 8;
+        const forgottenStartMs = Date.now() - (assignedHrs + 8) * 3600 * 1000; // 16h ago for an 8h shift (8h OT > 6h cap)
+        const forgottenStartIso = new Date(forgottenStartMs).toISOString();
+        const forgottenDateKey = forgottenStartIso.slice(0, 10);
+        const forgottenSessionId = `att-forgotten-${Date.now()}`;
+
+        const existingSessions = db.get('attendanceSessions').filter((s) => s.technicianId !== techUser.id);
+        existingSessions.push({
+          id: forgottenSessionId,
+          technicianId: techUser.id,
+          technicianName: techUser.name,
+          technicianEmail: techUser.email,
+          employeeCode: techUser.employeeCode,
+          date: forgottenDateKey,
+          assignedWorkHours: assignedHrs,
+          startTime: forgottenStartIso,
+          status: 'working',
+          breaks: [],
+          totalWorkSeconds: 0,
+          totalBreakSeconds: 0,
+          overtimeSeconds: 0,
+          notes: 'Forgotten shift test',
+          updatedAt: forgottenStartIso,
+        });
+        db.set('attendanceSessions', existingSessions);
+
+        // Next login / status check auto-stops forgotten timer at 6h OT cap and flags regularization
+        const statusRes = await fetch(`${baseUrl}/api/attendance/my-status`, {
+          headers: { 'x-user-id': techUser.id },
+        });
+        const statusJson = (await statusRes.json()) as any;
+        const flagged = (statusJson.pendingRegularizations || []).find((s: any) => s.id === forgottenSessionId);
+        assert(
+          'Forgotten timer > (assigned + 6h) auto-stops at 6h OT cap (21600s) and triggers next-login regularization',
+          statusRes.status === 200 &&
+            statusJson.needsRegularization === true &&
+            statusJson.needsFirstLoginStart === false &&
+            statusJson.maxOvertimeHoursPerDay === 6 &&
+            Boolean(flagged) &&
+            flagged.status === 'stopped' &&
+            flagged.overtimeCapExceeded === true &&
+            flagged.regularizationRequired === true &&
+            flagged.regularizationStatus === 'pending' &&
+            flagged.overtimeSeconds === 6 * 3600 &&
+            statusJson.overtimeSecondsToday <= 6 * 3600
+        );
+
+        // Starting a new shift is blocked while regularization is pending
+        const blockedStartRes = await fetch(`${baseUrl}/api/attendance/start`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-user-id': techUser.id },
+          body: JSON.stringify({ notes: 'Trying to start before regularizing' }),
+        });
+        assert(
+          'Starting new shift timer is blocked (400) until pending regularization is submitted',
+          blockedStartRes.status === 400
+        );
+
+        // Rejects empty/short reason
+        const shortReasonRes = await fetch(`${baseUrl}/api/attendance/regularize`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-user-id': techUser.id },
+          body: JSON.stringify({
+            sessionId: forgottenSessionId,
+            actualStopTime: new Date(forgottenStartMs + (assignedHrs + 1) * 3600 * 1000).toISOString(),
+            reason: 'ok',
+          }),
+        });
+        assert('Regularization rejects short/missing reason (400)', shortReasonRes.status === 400);
+
+        // Rejects actual stop time that still exceeds 6h OT cap
+        const overCapStopRes = await fetch(`${baseUrl}/api/attendance/regularize`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-user-id': techUser.id },
+          body: JSON.stringify({
+            sessionId: forgottenSessionId,
+            actualStopTime: new Date(forgottenStartMs + (assignedHrs + 7) * 3600 * 1000).toISOString(),
+            reason: 'Left timer running overnight by mistake',
+          }),
+        });
+        assert('Regularization rejects actual clock-out exceeding 6h OT cap (400)', overCapStopRes.status === 400);
+
+        // Valid regularization with actual clock-out (assigned + 1h OT) and reason succeeds
+        const validStopIso = new Date(forgottenStartMs + (assignedHrs + 1) * 3600 * 1000).toISOString();
+        const regReason = 'Forgot to stop shift timer when logging off after evening deployment';
+        const validRegRes = await fetch(`${baseUrl}/api/attendance/regularize`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-user-id': techUser.id },
+          body: JSON.stringify({
+            sessionId: forgottenSessionId,
+            actualStopTime: validStopIso,
+            reason: regReason,
+          }),
+        });
+        const validRegJson = (await validRegRes.json()) as any;
+        assert(
+          'Valid regularization recalculates work/OT (<= 6h), stores reason, and clears pending flag',
+          validRegRes.status === 200 &&
+            validRegJson?.session?.regularizationStatus === 'submitted' &&
+            validRegJson?.session?.regularizationRequired === false &&
+            validRegJson?.session?.regularizationReason === regReason &&
+            validRegJson?.session?.overtimeSeconds === 3600 &&
+            validRegJson?.status?.needsRegularization === false
+        );
+
+        // Technician cannot self-approve via admin review endpoint (403)
+        const techReviewRes = await fetch(
+          `${baseUrl}/api/attendance/regularizations/${encodeURIComponent(forgottenSessionId)}/review`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-user-id': techUser.id },
+            body: JSON.stringify({ decision: 'approved' }),
+          }
+        );
+        assert('Technician cannot self-approve regularization (403)', techReviewRes.status === 403);
+
+        // Super Admin can approve submitted regularization
+        const adminReviewRes = await fetch(
+          `${baseUrl}/api/attendance/regularizations/${encodeURIComponent(forgottenSessionId)}/review`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-user-id': superadmin.id },
+            body: JSON.stringify({ decision: 'approved', reviewNote: 'Verified with VPN logout log' }),
+          }
+        );
+        const adminReviewJson = (await adminReviewRes.json()) as any;
+        assert(
+          'Super Admin approves submitted regularization with audit review note',
+          adminReviewRes.status === 200 &&
+            adminReviewJson?.session?.regularizationStatus === 'approved' &&
+            adminReviewJson?.session?.regularizationReviewNote === 'Verified with VPN logout log'
+        );
+
+        // Starting a fresh shift timer now succeeds after regularization
+        const unlockedStartRes = await fetch(`${baseUrl}/api/attendance/start`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-user-id': techUser.id },
+          body: JSON.stringify({ notes: 'Fresh shift after regularization' }),
+        });
+        assert('Technician can start a new shift timer after submitting regularization', unlockedStartRes.status === 200);
+      }
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

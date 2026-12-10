@@ -34,6 +34,9 @@ export function formatHM(totalSeconds: number): string {
   return `${safe}s`;
 }
 
+export const MAX_OVERTIME_HOURS_PER_DAY = 6;
+export const MAX_OVERTIME_SECONDS_PER_DAY = MAX_OVERTIME_HOURS_PER_DAY * 3600;
+
 export const DEFAULT_ATTENDANCE_ROLES = ['superadmin', 'admin', 'technician'] as const;
 
 export function isUserAttendanceEligible(
@@ -54,11 +57,18 @@ export interface LiveAttendanceState {
   todaySessions: TechnicianAttendanceSession[];
   assignedWorkHoursPerDay: number;
   assignedShiftLabel?: string;
+  maxOvertimeHoursPerDay: number;
   liveWorkSeconds: number;
   liveBreakSeconds: number;
   liveOvertimeSeconds: number;
   isOvertime: boolean;
+  overtimeCapReached: boolean;
   needsFirstLoginStart: boolean;
+  pendingRegularizations: TechnicianAttendanceSession[];
+  needsRegularization: boolean;
+  regularizationModalOpen: boolean;
+  openRegularizationModal: () => void;
+  closeRegularizationModal: () => void;
   assignedTasks: TechnicianAssignedTask[];
   error: string | null;
   refresh: () => Promise<void>;
@@ -66,8 +76,16 @@ export interface LiveAttendanceState {
   stopTimer: (notes?: string) => Promise<void>;
   startBreak: (reason?: string) => Promise<void>;
   stopBreak: () => Promise<void>;
+  submitRegularization: (sessionId: string, actualStopTime: string, reason: string) => Promise<boolean>;
   toggleAssignedTaskComplete: (task: TechnicianAssignedTask) => Promise<void>;
   cancelAssignedTask: (taskId: string, cancelReason: string) => Promise<void>;
+}
+
+function toLocalDateTimeInputValue(isoOrMs: string | number): string {
+  const d = new Date(isoOrMs);
+  if (isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 function computeLiveFromSessions(
@@ -126,8 +144,10 @@ function computeLiveFromSessions(
   }
 
   const targetSec = Math.round((assignedHours || 8) * 3600);
-  const overtime = Math.max(0, totalWork - targetSec);
-  return { totalWork, totalBreak, overtime };
+  const uncappedOvertime = Math.max(0, totalWork - targetSec);
+  const overtime = Math.min(MAX_OVERTIME_SECONDS_PER_DAY, uncappedOvertime);
+  const overtimeCapReached = uncappedOvertime >= MAX_OVERTIME_SECONDS_PER_DAY;
+  return { totalWork, totalBreak, overtime, uncappedOvertime, overtimeCapReached };
 }
 
 export function useTechnicianAttendance(
@@ -143,10 +163,16 @@ export function useTechnicianAttendance(
   const [todaySessions, setTodaySessions] = useState<TechnicianAttendanceSession[]>([]);
   const [assignedWorkHoursPerDay, setAssignedWorkHoursPerDay] = useState<number>(8);
   const [assignedShiftLabel, setAssignedShiftLabel] = useState<string | undefined>(undefined);
+  const [maxOvertimeHoursPerDay, setMaxOvertimeHoursPerDay] = useState<number>(MAX_OVERTIME_HOURS_PER_DAY);
+  const [pendingRegularizations, setPendingRegularizations] = useState<TechnicianAttendanceSession[]>([]);
+  const [needsRegularization, setNeedsRegularization] = useState<boolean>(false);
+  const [regularizationDismissed, setRegularizationDismissed] = useState<boolean>(false);
   const [assignedTasks, setAssignedTasks] = useState<TechnicianAssignedTask[]>([]);
   const [needsFirstLoginStart, setNeedsFirstLoginStart] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(Date.now());
+  const capAutoRefreshSentRef = React.useRef<string | null>(null);
+  const prevPendingIdsRef = React.useRef<string>('');
 
   const applyServerStatus = useCallback((res: any) => {
     if (!res) return;
@@ -155,7 +181,19 @@ export function useTechnicianAttendance(
     setTodaySessions(Array.isArray(res.todaySessions) ? res.todaySessions : []);
     setAssignedWorkHoursPerDay(res.assignedWorkHoursPerDay || 8);
     setAssignedShiftLabel(res.assignedShiftLabel);
-    setNeedsFirstLoginStart(Boolean(res.needsFirstLoginStart));
+    setMaxOvertimeHoursPerDay(res.maxOvertimeHoursPerDay || MAX_OVERTIME_HOURS_PER_DAY);
+    const pending: TechnicianAttendanceSession[] = Array.isArray(res.pendingRegularizations)
+      ? res.pendingRegularizations
+      : [];
+    setPendingRegularizations(pending);
+    const hasPending = Boolean(res.needsRegularization || pending.length > 0);
+    setNeedsRegularization(hasPending);
+    const pendingSignature = pending.map((p) => p.id).join(',');
+    if (hasPending && pendingSignature !== prevPendingIdsRef.current) {
+      setRegularizationDismissed(false);
+    }
+    prevPendingIdsRef.current = pendingSignature;
+    setNeedsFirstLoginStart(Boolean(res.needsFirstLoginStart) && !hasPending);
     setNowMs(Date.now());
   }, []);
 
@@ -174,10 +212,18 @@ export function useTechnicianAttendance(
   }, [isEligible, applyServerStatus]);
 
   useEffect(() => {
+    setRegularizationDismissed(false);
+    prevPendingIdsRef.current = '';
+    capAutoRefreshSentRef.current = null;
+  }, [currentUser?.id]);
+
+  useEffect(() => {
     if (!isEligible) {
       setCurrentStatus('not_started');
       setActiveSession(null);
       setTodaySessions([]);
+      setPendingRegularizations([]);
+      setNeedsRegularization(false);
       setAssignedTasks([]);
       setNeedsFirstLoginStart(false);
       return;
@@ -199,7 +245,28 @@ export function useTechnicianAttendance(
     return () => clearInterval(ticker);
   }, [isEligible, currentStatus]);
 
+  const computed = computeLiveFromSessions(activeSession, todaySessions, assignedWorkHoursPerDay, nowMs);
+
+  // Immediately sync with backend if live working timer crosses the 6-hour overtime cap
+  useEffect(() => {
+    if (
+      isEligible &&
+      activeSession &&
+      (currentStatus === 'working' || currentStatus === 'on_break') &&
+      computed.uncappedOvertime > MAX_OVERTIME_SECONDS_PER_DAY &&
+      capAutoRefreshSentRef.current !== activeSession.id
+    ) {
+      capAutoRefreshSentRef.current = activeSession.id;
+      refresh();
+    }
+  }, [isEligible, activeSession, currentStatus, computed.uncappedOvertime, refresh]);
+
   const startTimer = async (notes?: string) => {
+    if (needsRegularization) {
+      setRegularizationDismissed(false);
+      setError('Please submit regularization for your auto-stopped shift before starting a new timer.');
+      return;
+    }
     setActionLoading(true);
     setError(null);
     try {
@@ -207,7 +274,12 @@ export function useTechnicianAttendance(
       applyServerStatus(res.status);
       onToast?.('Shift working timer started!');
     } catch (err: any) {
-      setError(err.message || 'Failed to start timer');
+      const msg = err.message || 'Failed to start timer';
+      setError(msg);
+      if (msg.toLowerCase().includes('regulariz')) {
+        setRegularizationDismissed(false);
+        await refresh();
+      }
     } finally {
       setActionLoading(false);
     }
@@ -255,6 +327,30 @@ export function useTechnicianAttendance(
     }
   };
 
+  const submitRegularization = async (
+    sessionId: string,
+    actualStopTime: string,
+    reason: string
+  ): Promise<boolean> => {
+    setActionLoading(true);
+    setError(null);
+    try {
+      const res = await api.submitAttendanceRegularization({
+        sessionId,
+        actualStopTime,
+        reason,
+      });
+      applyServerStatus(res.status);
+      onToast?.(res.message || 'Shift regularization submitted successfully.');
+      return true;
+    } catch (err: any) {
+      setError(err.message || 'Failed to submit shift regularization');
+      return false;
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   const toggleAssignedTaskComplete = async (task: TechnicianAssignedTask) => {
     const nextStatus = task.status === 'completed' ? 'pending' : 'completed';
     setActionLoading(true);
@@ -295,8 +391,6 @@ export function useTechnicianAttendance(
     }
   };
 
-  const computed = computeLiveFromSessions(activeSession, todaySessions, assignedWorkHoursPerDay, nowMs);
-
   return {
     isEligible,
     loading,
@@ -306,11 +400,18 @@ export function useTechnicianAttendance(
     todaySessions,
     assignedWorkHoursPerDay,
     assignedShiftLabel,
+    maxOvertimeHoursPerDay,
     liveWorkSeconds: computed.totalWork,
     liveBreakSeconds: computed.totalBreak,
     liveOvertimeSeconds: computed.overtime,
     isOvertime: computed.overtime > 0,
+    overtimeCapReached: computed.overtimeCapReached,
     needsFirstLoginStart,
+    pendingRegularizations,
+    needsRegularization,
+    regularizationModalOpen: needsRegularization && !regularizationDismissed,
+    openRegularizationModal: () => setRegularizationDismissed(false),
+    closeRegularizationModal: () => setRegularizationDismissed(true),
     assignedTasks,
     error,
     refresh,
@@ -318,6 +419,7 @@ export function useTechnicianAttendance(
     stopTimer,
     startBreak,
     stopBreak,
+    submitRegularization,
     toggleAssignedTaskComplete,
     cancelAssignedTask,
   };
@@ -336,6 +438,9 @@ export const TechnicianNavbarTimerWidget: React.FC<{
     liveOvertimeSeconds,
     isOvertime,
     assignedWorkHoursPerDay,
+    needsRegularization,
+    pendingRegularizations,
+    openRegularizationModal,
     actionLoading,
     startTimer,
     stopTimer,
@@ -349,13 +454,15 @@ export const TechnicianNavbarTimerWidget: React.FC<{
       <div className="flex items-center gap-1.5 pr-1.5 border-r border-slate-200 dark:border-slate-800">
         <span
           className={`w-2 h-2 rounded-full shrink-0 ${
-            currentStatus === 'working'
-              ? 'bg-emerald-500 animate-pulse'
-              : currentStatus === 'on_break'
-                ? 'bg-amber-500 animate-pulse'
-                : currentStatus === 'stopped'
-                  ? 'bg-slate-400'
-                  : 'bg-rose-500'
+            needsRegularization
+              ? 'bg-amber-500 animate-pulse'
+              : currentStatus === 'working'
+                ? 'bg-emerald-500 animate-pulse'
+                : currentStatus === 'on_break'
+                  ? 'bg-amber-500 animate-pulse'
+                  : currentStatus === 'stopped'
+                    ? 'bg-slate-400'
+                    : 'bg-rose-500'
           }`}
         />
         <div className="flex flex-col leading-none">
@@ -363,21 +470,33 @@ export const TechnicianNavbarTimerWidget: React.FC<{
             {currentStatus === 'on_break' ? formatHMS(liveBreakSeconds) : formatHMS(liveWorkSeconds)}
           </span>
           <span className="text-[9px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-            {currentStatus === 'working'
-              ? isOvertime
-                ? `OT +${formatHM(liveOvertimeSeconds)}`
-                : `Work / ${assignedWorkHoursPerDay}h`
-              : currentStatus === 'on_break'
-                ? 'On Break'
-                : currentStatus === 'stopped'
-                  ? 'Shift Done'
-                  : 'Shift'}
+            {needsRegularization
+              ? `Reg. Req (${pendingRegularizations.length})`
+              : currentStatus === 'working'
+                ? isOvertime
+                  ? `OT +${formatHM(liveOvertimeSeconds)}`
+                  : `Work / ${assignedWorkHoursPerDay}h`
+                : currentStatus === 'on_break'
+                  ? 'On Break'
+                  : currentStatus === 'stopped'
+                    ? 'Shift Done'
+                    : 'Shift'}
           </span>
         </div>
       </div>
 
       {/* Timer Action Controls */}
-      {currentStatus === 'not_started' || currentStatus === 'stopped' ? (
+      {needsRegularization ? (
+        <button
+          type="button"
+          onClick={openRegularizationModal}
+          className="flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-bold bg-amber-500 hover:bg-amber-400 text-slate-950 transition-all cursor-pointer shadow-2xs whitespace-nowrap shrink-0"
+          title="Overtime exceeded 6h cap — click to regularize your forgotten shift clock-out with reason"
+        >
+          <AlertTriangle className="w-3 h-3 shrink-0" />
+          <span>Regularize</span>
+        </button>
+      ) : currentStatus === 'not_started' || currentStatus === 'stopped' ? (
         <button
           type="button"
           disabled={actionLoading}
@@ -440,6 +559,302 @@ export const TechnicianNavbarTimerWidget: React.FC<{
 };
 
 /* ========================================================================= */
+/* 1B. Next-Login Overtime Cap (>6h) Shift Regularization Modal              */
+/* ========================================================================= */
+const REGULARIZATION_QUICK_REASONS = [
+  'Forgot to stop shift timer at end of shift',
+  'Closed browser / shut down workstation before clocking out',
+  'Network / VPN disconnection prevented stopping the timer',
+  'Left for field / on-site support and missed stopping the timer',
+];
+
+export const TechnicianRegularizationModal: React.FC<{
+  isOpen: boolean;
+  user: User;
+  attendance: LiveAttendanceState;
+}> = ({ isOpen, user, attendance }) => {
+  const session = attendance.pendingRegularizations[0] || null;
+  const [actualStopTime, setActualStopTime] = useState('');
+  const [reason, setReason] = useState('');
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!session) return;
+    const startMs = new Date(session.startTime).getTime();
+    const breakSec = session.totalBreakSeconds || 0;
+    const targetSec = Math.round((session.assignedWorkHours || attendance.assignedWorkHoursPerDay || 8) * 3600);
+    const defaultStopMs = !isNaN(startMs)
+      ? Math.min(Date.now(), startMs + (targetSec + breakSec) * 1000)
+      : Date.now();
+    const prefillIso = session.regularizedStopTime || new Date(defaultStopMs).toISOString();
+    setActualStopTime(toLocalDateTimeInputValue(prefillIso));
+    setReason(session.regularizationReason || '');
+    setLocalError(null);
+  }, [session?.id, session?.startTime, session?.assignedWorkHours, session?.totalBreakSeconds, session?.regularizedStopTime, session?.regularizationReason, attendance.assignedWorkHoursPerDay]);
+
+  if (!isOpen || !attendance.needsRegularization || !session) return null;
+
+  const startMs = new Date(session.startTime).getTime();
+  const parsedStopMs = actualStopTime ? new Date(actualStopTime).getTime() : NaN;
+  const breakSec = session.totalBreakSeconds || 0;
+  const targetHours = session.assignedWorkHours || attendance.assignedWorkHoursPerDay || 8;
+  const targetSec = Math.round(targetHours * 3600);
+  const maxWorkSec = targetSec + MAX_OVERTIME_SECONDS_PER_DAY;
+
+  const previewWorkSec =
+    !isNaN(startMs) && !isNaN(parsedStopMs) && parsedStopMs > startMs
+      ? Math.max(0, Math.floor((parsedStopMs - startMs) / 1000) - breakSec)
+      : 0;
+  const previewOtSec = Math.max(0, previewWorkSec - targetSec);
+  const exceedsCap = previewWorkSec > maxWorkSec;
+  const isInFuture = !isNaN(parsedStopMs) && parsedStopMs > Date.now() + 60_000;
+  const isBeforeStart = !isNaN(startMs) && !isNaN(parsedStopMs) && parsedStopMs <= startMs;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLocalError(null);
+    if (!actualStopTime || isNaN(parsedStopMs)) {
+      setLocalError('Please enter your actual clock-out date and time.');
+      return;
+    }
+    if (isBeforeStart) {
+      setLocalError('Actual clock-out time must be after your clock-in time.');
+      return;
+    }
+    if (isInFuture) {
+      setLocalError('Actual clock-out time cannot be in the future.');
+      return;
+    }
+    if (exceedsCap) {
+      setLocalError(
+        `Overtime cannot exceed ${MAX_OVERTIME_HOURS_PER_DAY} hours/day (max ${targetHours + MAX_OVERTIME_HOURS_PER_DAY}h total work). Please enter your actual shift end time.`
+      );
+      return;
+    }
+    if (reason.trim().length < 5) {
+      setLocalError('Please provide a clear regularization reason (at least 5 characters).');
+      return;
+    }
+
+    const ok = await attendance.submitRegularization(
+      session.id,
+      new Date(parsedStopMs).toISOString(),
+      reason.trim()
+    );
+    if (ok) {
+      setReason('');
+      setLocalError(null);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in duration-200">
+      <div className="relative w-full max-w-lg max-h-[90vh] flex flex-col neu-modal rounded-2xl border border-amber-500/40 shadow-2xl overflow-hidden animate-in zoom-in-95 duration-200">
+        {/* Header */}
+        <div className="px-6 py-4 border-b border-amber-500/20 bg-amber-500/10 flex items-start justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-3.5">
+            <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-amber-500 to-rose-600 flex items-center justify-center text-white shadow-lg shadow-amber-500/25 shrink-0">
+              <AlertTriangle className="w-6 h-6" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-base font-extrabold text-slate-900 dark:text-white">
+                  Shift Attendance Regularization Required
+                </h2>
+                {attendance.pendingRegularizations.length > 1 && (
+                  <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-bold bg-amber-500/20 text-amber-800 dark:text-amber-200 border border-amber-500/40">
+                    1 of {attendance.pendingRegularizations.length}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                {user.name} · Overtime exceeded the {attendance.maxOvertimeHoursPerDay}-hour daily cap
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={attendance.closeRegularizationModal}
+            className="p-1.5 rounded-xl neu-btn text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer shrink-0"
+            title="Minimize for now (shift start remains paused until regularized)"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Scrollable Body */}
+        <form onSubmit={handleSubmit} className="p-6 space-y-4 overflow-y-auto">
+          <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+            <strong>Timer Auto-Stopped ({attendance.maxOvertimeHoursPerDay}h OT Cap):</strong>{' '}
+            Your shift timer ran beyond the maximum {attendance.maxOvertimeHoursPerDay}-hour daily overtime limit, which indicates you forgot to stop your timer. Please confirm your <strong>actual clock-out time</strong> and provide a <strong>reason</strong> before starting a new shift.
+          </div>
+
+          {session.regularizationStatus === 'rejected' && (
+            <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-700 dark:text-rose-300 space-y-1">
+              <div className="font-bold">Re-submission Requested by Admin</div>
+              <div>{session.regularizationReviewNote || 'Please update your actual clock-out time and reason and submit again.'}</div>
+            </div>
+          )}
+
+          {/* Flagged Session Details */}
+          <div className="p-4 rounded-xl neu-pressed grid grid-cols-2 gap-3 text-xs">
+            <div>
+              <div className="text-[10px] uppercase tracking-wider font-bold text-slate-500 dark:text-slate-400">
+                Shift Date
+              </div>
+              <div className="font-mono font-bold text-slate-900 dark:text-white mt-0.5">
+                {session.date}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] uppercase tracking-wider font-bold text-slate-500 dark:text-slate-400">
+                Assigned Target / OT Cap
+              </div>
+              <div className="font-mono font-bold text-cyan-700 dark:text-cyan-400 mt-0.5">
+                {targetHours}h shift · max +{attendance.maxOvertimeHoursPerDay}h OT
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] uppercase tracking-wider font-bold text-slate-500 dark:text-slate-400">
+                Clock-In Time
+              </div>
+              <div className="font-mono font-semibold text-slate-800 dark:text-slate-200 mt-0.5">
+                {new Date(session.startTime).toLocaleString([], {
+                  month: 'short',
+                  day: 'numeric',
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] uppercase tracking-wider font-bold text-rose-500">
+                Auto-Stopped At (6h Cap)
+              </div>
+              <div className="font-mono font-semibold text-rose-600 dark:text-rose-400 mt-0.5">
+                {session.stopTime
+                  ? new Date(session.stopTime).toLocaleString([], {
+                      month: 'short',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                    })
+                  : 'Capped'}
+              </div>
+            </div>
+          </div>
+
+          {/* Actual Clock-Out Time Picker */}
+          <div className="space-y-1.5">
+            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
+              Actual Shift Clock-Out Date &amp; Time <span className="text-rose-500">*</span>
+            </label>
+            <input
+              type="datetime-local"
+              required
+              value={actualStopTime}
+              onChange={(e) => {
+                setActualStopTime(e.target.value);
+                setLocalError(null);
+              }}
+              className="w-full px-3 py-2 text-xs font-mono neu-input rounded-xl focus:outline-none"
+            />
+            {!isNaN(parsedStopMs) && !isBeforeStart && !isInFuture && (
+              <div className="flex items-center justify-between text-[11px] px-1 pt-0.5">
+                <span className="text-slate-500 dark:text-slate-400">
+                  Recalculated Work:{' '}
+                  <strong className="font-mono text-cyan-700 dark:text-cyan-400">
+                    {formatHM(previewWorkSec)}
+                  </strong>
+                  {breakSec > 0 && ` (excl. ${formatHM(breakSec)} break)`}
+                </span>
+                <span
+                  className={`font-mono font-bold ${
+                    exceedsCap
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : previewOtSec > 0
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-emerald-600 dark:text-emerald-400'
+                  }`}
+                >
+                  {exceedsCap
+                    ? `Exceeds ${MAX_OVERTIME_HOURS_PER_DAY}h OT Cap!`
+                    : previewOtSec > 0
+                      ? `OT: +${formatHM(previewOtSec)}`
+                      : 'No Overtime'}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Quick-Pick Reasons + Mandatory Textarea */}
+          <div className="space-y-2">
+            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
+              Regularization Reason <span className="text-rose-500">*</span>
+            </label>
+            <div className="flex flex-wrap gap-1.5">
+              {REGULARIZATION_QUICK_REASONS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => {
+                    setReason(preset);
+                    setLocalError(null);
+                  }}
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-semibold border transition-all cursor-pointer ${
+                    reason === preset
+                      ? 'bg-amber-500/20 border-amber-500 text-amber-800 dark:text-amber-200'
+                      : 'neu-btn border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+            <textarea
+              rows={3}
+              required
+              value={reason}
+              onChange={(e) => {
+                setReason(e.target.value);
+                setLocalError(null);
+              }}
+              placeholder="Explain why the timer was not stopped on time (e.g., Forgot to stop timer when leaving office at 6:30 PM)..."
+              className="w-full px-3 py-2 text-xs neu-input rounded-xl focus:outline-none resize-none"
+            />
+          </div>
+
+          {(localError || attendance.error) && (
+            <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 text-xs font-medium flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{localError || attendance.error}</span>
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-200 dark:border-white/10">
+            <button
+              type="button"
+              onClick={attendance.closeRegularizationModal}
+              className="px-4 py-2 text-xs font-semibold neu-btn rounded-xl text-slate-600 dark:text-slate-300 cursor-pointer"
+            >
+              Later
+            </button>
+            <button
+              type="submit"
+              disabled={attendance.actionLoading || exceedsCap || isBeforeStart || isInFuture || reason.trim().length < 5}
+              className="flex items-center gap-2 px-5 py-2.5 text-xs font-bold rounded-xl text-slate-950 bg-gradient-to-r from-amber-400 to-orange-500 hover:from-amber-300 hover:to-orange-400 shadow-lg shadow-amber-500/20 cursor-pointer disabled:opacity-50"
+            >
+              <CheckCircle2 className="w-4 h-4" />
+              <span>{attendance.actionLoading ? 'Submitting...' : 'Submit Regularization'}</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};
+
+/* ========================================================================= */
 /* 2. First-Login Shift Prompt Modal (Shown on Technician's First Login)     */
 /* ========================================================================= */
 export const TechnicianFirstLoginTimerModal: React.FC<{
@@ -450,7 +865,7 @@ export const TechnicianFirstLoginTimerModal: React.FC<{
 }> = ({ isOpen, user, attendance, onDismiss }) => {
   const [notes, setNotes] = useState('');
 
-  if (!isOpen || !attendance.needsFirstLoginStart) return null;
+  if (!isOpen || !attendance.needsFirstLoginStart || attendance.needsRegularization) return null;
 
   const handleStart = async () => {
     await attendance.startTimer(notes);
@@ -494,6 +909,12 @@ export const TechnicianFirstLoginTimerModal: React.FC<{
             <span className="text-slate-500 dark:text-slate-400 font-medium">Assigned Work Hours</span>
             <span className="font-mono font-bold text-cyan-700 dark:text-cyan-400">
               {attendance.assignedWorkHoursPerDay} hrs / day
+            </span>
+          </div>
+          <div className="flex items-center justify-between">
+            <span className="text-slate-500 dark:text-slate-400 font-medium">Max Overtime Cap</span>
+            <span className="font-mono font-semibold text-amber-700 dark:text-amber-300">
+              {attendance.maxOvertimeHoursPerDay} hrs / day (auto-stop)
             </span>
           </div>
           {attendance.assignedShiftLabel && (
@@ -566,10 +987,14 @@ export const TechnicianShiftCard: React.FC<{
     activeSession,
     todaySessions,
     assignedWorkHoursPerDay,
+    maxOvertimeHoursPerDay,
     liveWorkSeconds,
     liveBreakSeconds,
     liveOvertimeSeconds,
     isOvertime,
+    needsRegularization,
+    pendingRegularizations,
+    openRegularizationModal,
     actionLoading,
     startTimer,
     stopTimer,
@@ -584,6 +1009,29 @@ export const TechnicianShiftCard: React.FC<{
 
   return (
     <div className="neu-flat rounded-2xl border border-slate-200 dark:border-white/10 p-5 space-y-4">
+      {needsRegularization && (
+        <div className="p-3.5 rounded-xl bg-amber-500/15 border border-amber-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <div className="font-extrabold">
+                Shift Regularization Pending ({pendingRegularizations.length})
+              </div>
+              <div className="text-[11px] opacity-90 mt-0.5">
+                A previous shift exceeded the {maxOvertimeHoursPerDay}-hour overtime cap and was auto-stopped. Submit your actual clock-out time &amp; reason to unlock starting a new shift.
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={openRegularizationModal}
+            className="px-4 py-2 rounded-xl text-xs font-extrabold bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-sm cursor-pointer shrink-0 whitespace-nowrap"
+          >
+            Regularize Now
+          </button>
+        </div>
+      )}
+
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="flex items-start sm:items-center gap-3.5">
           <div
@@ -624,7 +1072,7 @@ export const TechnicianShiftCard: React.FC<{
               {isOvertime && (
                 <span className="px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase font-mono bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/40 flex items-center gap-1">
                   <Flame className="w-3 h-3" />
-                  Overtime +{formatHMS(liveOvertimeSeconds)}
+                  Overtime +{formatHMS(liveOvertimeSeconds)} (Max {maxOvertimeHoursPerDay}h)
                 </span>
               )}
             </div>
@@ -632,6 +1080,10 @@ export const TechnicianShiftCard: React.FC<{
               {user.name} · Assigned Daily Target:{' '}
               <strong className="font-mono text-cyan-700 dark:text-cyan-400">
                 {assignedWorkHoursPerDay} hrs/day
+              </strong>
+              {' · '}OT Cap:{' '}
+              <strong className="font-mono text-amber-700 dark:text-amber-400">
+                {maxOvertimeHoursPerDay}h max
               </strong>
               {activeSession?.startTime && (
                 <>
@@ -670,7 +1122,7 @@ export const TechnicianShiftCard: React.FC<{
                 <div className="w-px h-7 bg-slate-300 dark:bg-white/10" />
                 <div>
                   <div className="text-[10px] uppercase tracking-wider font-bold text-rose-500">
-                    Overtime
+                    Overtime (Cap {maxOvertimeHoursPerDay}h)
                   </div>
                   <div className="font-mono text-base font-extrabold tabular-nums text-rose-600 dark:text-rose-400">
                     +{formatHMS(liveOvertimeSeconds)}
@@ -682,15 +1134,26 @@ export const TechnicianShiftCard: React.FC<{
 
           <div className="flex items-center gap-2">
             {(currentStatus === 'not_started' || currentStatus === 'stopped') && (
-              <button
-                type="button"
-                disabled={actionLoading}
-                onClick={() => startTimer()}
-                className="flex items-center gap-1.5 px-4 py-2 text-xs font-bold rounded-xl text-white bg-gradient-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 shadow-md cursor-pointer disabled:opacity-50"
-              >
-                <Play className="w-3.5 h-3.5 fill-current" />
-                <span>{currentStatus === 'stopped' ? 'Start New Session' : 'Start Timer'}</span>
-              </button>
+              needsRegularization ? (
+                <button
+                  type="button"
+                  onClick={openRegularizationModal}
+                  className="flex items-center gap-1.5 px-4 py-2 text-xs font-extrabold rounded-xl text-slate-950 bg-amber-500 hover:bg-amber-400 shadow-md cursor-pointer"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>Regularize Shift First</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={actionLoading}
+                  onClick={() => startTimer()}
+                  className="flex items-center gap-1.5 px-4 py-2 text-xs font-bold rounded-xl text-white bg-gradient-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 shadow-md cursor-pointer disabled:opacity-50"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                  <span>{currentStatus === 'stopped' ? 'Start New Session' : 'Start Timer'}</span>
+                </button>
+              )
             )}
 
             {currentStatus === 'working' && (
@@ -782,7 +1245,7 @@ export const TechnicianShiftCard: React.FC<{
             Daily Target Progress ({formatHM(liveWorkSeconds)} / {assignedWorkHoursPerDay}h assigned)
           </span>
           <span className={`font-mono font-bold ${isOvertime ? 'text-rose-600 dark:text-rose-400' : 'text-cyan-700 dark:text-cyan-400'}`}>
-            {isOvertime ? `100% + ${formatHM(liveOvertimeSeconds)} Overtime` : `${progressPercent}%`}
+            {isOvertime ? `100% + ${formatHM(liveOvertimeSeconds)} Overtime (Max ${maxOvertimeHoursPerDay}h)` : `${progressPercent}%`}
           </span>
         </div>
         <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">

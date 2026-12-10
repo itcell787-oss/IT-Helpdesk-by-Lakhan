@@ -20,7 +20,11 @@ import { NewTicketModal } from './components/NewTicketModal';
 import { CommandPalette } from './components/CommandPalette';
 import { AuthLoginModal } from './components/AuthLoginModal';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
-import { useTechnicianAttendance, TechnicianFirstLoginTimerModal } from './components/TechnicianShiftTimer';
+import {
+  useTechnicianAttendance,
+  TechnicianFirstLoginTimerModal,
+  TechnicianRegularizationModal,
+} from './components/TechnicianShiftTimer';
 import { api } from './services/api';
 import {
   Ticket,
@@ -2093,11 +2097,24 @@ export default function App() {
         />
       )}
 
+      {/* Mandatory Next-Login Shift Regularization Modal when >6h Overtime Cap is Exceeded */}
+      {currentUser && technicianAttendance.isEligible && (
+        <TechnicianRegularizationModal
+          isOpen={Boolean(
+            !currentUser.mustChangePassword &&
+            technicianAttendance.regularizationModalOpen
+          )}
+          user={currentUser}
+          attendance={technicianAttendance}
+        />
+      )}
+
       {/* First-Login Shift Timer Prompt for Enrolled Staff & Technicians */}
       {currentUser && technicianAttendance.isEligible && (
         <TechnicianFirstLoginTimerModal
           isOpen={Boolean(
             !currentUser.mustChangePassword &&
+            !technicianAttendance.needsRegularization &&
             technicianAttendance.needsFirstLoginStart &&
             !firstLoginTimerDismissed
           )}

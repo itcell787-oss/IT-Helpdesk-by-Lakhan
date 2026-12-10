@@ -19,6 +19,8 @@ import {
   formatDurationHM,
   computeSessionDurations,
   isUserAttendanceEligible,
+  submitAttendanceRegularization,
+  reviewAttendanceRegularization,
 } from './attendanceEngine';
 import {
   Ticket,
@@ -6407,6 +6409,63 @@ apiRouter.post('/attendance/break/stop', (req: Request, res: Response) => {
     });
   } catch (err: any) {
     res.status(400).json({ error: err.message || 'Could not stop break timer' });
+  }
+});
+
+apiRouter.post('/attendance/regularize', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  const { sessionId, actualStopTime, reason } = req.body || {};
+  if (!sessionId || !actualStopTime || !reason) {
+    return res.status(400).json({ error: 'sessionId, actualStopTime, and reason are required for regularization.' });
+  }
+  try {
+    const session = submitAttendanceRegularization(actor, {
+      sessionId: String(sessionId),
+      actualStopTime: String(actualStopTime),
+      reason: String(reason),
+    });
+    logAudit(
+      actor,
+      'attendance.regularization_submitted',
+      'auth',
+      session.id,
+      `${actor.name} regularized attendance for ${session.date} (Clock-out: ${session.stopTime}, Worked: ${formatDurationHM(session.totalWorkSeconds)}, OT: ${formatDurationHM(session.overtimeSeconds)}). Reason: ${session.regularizationReason}`
+    );
+    res.json({
+      success: true,
+      session,
+      status: getMyAttendanceStatus(actor),
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Could not submit attendance regularization' });
+  }
+});
+
+apiRouter.post('/attendance/regularizations/:sessionId/review', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor || (actor.role !== 'superadmin' && actor.role !== 'admin')) {
+    return res.status(403).json({ error: 'Permission denied: Only Super Admin or Admin can review attendance regularizations.' });
+  }
+  const { sessionId } = req.params;
+  const decision = req.body?.decision === 'rejected' ? 'rejected' : 'approved';
+  try {
+    const session = reviewAttendanceRegularization(actor, sessionId, {
+      decision,
+      reviewNote: req.body?.reviewNote,
+    });
+    logAudit(
+      actor,
+      `attendance.regularization_${decision}`,
+      'auth',
+      session.id,
+      `${actor.name} ${decision} attendance regularization for ${session.technicianName} (${session.date})${session.regularizationReviewNote ? ` — Note: ${session.regularizationReviewNote}` : ''}`
+    );
+    res.json({ success: true, session });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message || 'Failed to review regularization' });
   }
 });
 

@@ -12,6 +12,7 @@ import {
   formatDurationHM,
   getLocalDateKey,
   getLocalMonthKey,
+  enforceOvertimeCapAndDetectRegularization,
 } from './attendanceEngine';
 
 export interface EmailTestResult {
@@ -3035,6 +3036,10 @@ class EmailGatewayService {
 
     if (this.pollingTimer) return;
     this.pollingTimer = setInterval(async () => {
+      try {
+        enforceOvertimeCapAndDetectRegularization();
+      } catch {}
+
       try {
         await this.checkAndRunAttendanceSchedules();
       } catch {}
