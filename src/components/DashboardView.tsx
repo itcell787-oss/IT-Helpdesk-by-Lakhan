@@ -119,6 +119,36 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const canManageAnnouncements = Boolean(
     currentUser && ['technician', 'admin', 'superadmin'].includes(currentUser.role)
   );
+  const isAdminOrSuperadmin = Boolean(
+    currentUser && ['superadmin', 'admin'].includes(currentUser.role)
+  );
+  const canViewReports = Boolean(
+    currentUser &&
+      (currentUser.role === 'superadmin' ||
+        currentUser.privileges?.canViewReports === true ||
+        (Array.isArray(currentUser.privileges?.allowedViews) &&
+          currentUser.privileges.allowedViews.includes('reports')) ||
+        (currentUser.privileges?.canViewReports !== false &&
+          ['admin', 'technician'].includes(currentUser.role)))
+  );
+  const canViewAuditLogs = Boolean(
+    currentUser && ['superadmin', 'admin', 'auditor'].includes(currentUser.role)
+  );
+  const canViewEngineStatus = Boolean(
+    currentUser && ['superadmin', 'admin', 'technician'].includes(currentUser.role)
+  );
+  const canViewTickets = Boolean(
+    currentUser &&
+      currentUser.role !== 'inventory_manager' &&
+      (currentUser.role === 'superadmin' ||
+        (currentUser.role === 'manager'
+          ? currentUser.privileges?.canViewTickets === true ||
+            (currentUser.privileges?.canViewTickets !== false &&
+              (!Array.isArray(currentUser.privileges?.allowedViews) ||
+                currentUser.privileges.allowedViews.includes('tickets')) &&
+              currentUser.privileges?.canManageTickets !== false)
+          : true))
+  );
   const activeAnnouncementsCount = announcements.filter(
     (a) => a.isActive && (!a.expiresAt || new Date(a.expiresAt).getTime() > Date.now())
   ).length;
@@ -793,24 +823,28 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </button>
 
           {/* Export Agent CSV */}
-          <button
-            type="button"
-            onClick={handleExportAgentCsv}
-            className="neu-btn flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-400 rounded-xl cursor-pointer hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
-            title="Download agent resolution performance breakdown as CSV"
-          >
-            <FileSpreadsheet className="w-3.5 h-3.5" />
-            <span>Export CSV</span>
-          </button>
+          {canViewReports && (
+            <button
+              type="button"
+              onClick={handleExportAgentCsv}
+              className="neu-btn flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-400 rounded-xl cursor-pointer hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
+              title="Download agent resolution performance breakdown as CSV"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span>Export CSV</span>
+            </button>
+          )}
 
-          <button
-            type="button"
-            onClick={onOpenEmailSimulator}
-            className="neu-btn flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200 rounded-xl cursor-pointer"
-          >
-            <Mail className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
-            Simulate Email
-          </button>
+          {isAdminOrSuperadmin && (
+            <button
+              type="button"
+              onClick={onOpenEmailSimulator}
+              className="neu-btn flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200 rounded-xl cursor-pointer"
+            >
+              <Mail className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+              Simulate Email
+            </button>
+          )}
 
           {canManageAnnouncements && onCreateAnnouncement && onUpdateAnnouncement && onDeleteAnnouncement && (
             <button
@@ -856,10 +890,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       )}
 
       {/* =========================================================================
-          LIVE CONNECTED HELPDESK EMAIL GATEWAY WIDGET
+          LIVE CONNECTED HELPDESK EMAIL GATEWAY WIDGET (Admin & Superadmin Only)
           Shows active connected helpdesk email, provider, inbound intake, and outbound replies
          ========================================================================= */}
-      {(() => {
+      {isAdminOrSuperadmin && (() => {
         const gw = defaultGatewayConfig;
         const connectedEmail = gw?.fromEmail || '';
         const provider = gw?.serviceProvider || 'self_hosted_imap';
@@ -1232,50 +1266,54 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       </div>
 
       {/* Agent Ticket Resolution Status Breakdown banner linking to Reports & SLA Metrics */}
-      <div className="neu-flat p-4 rounded-2xl border border-slate-200/90 dark:border-white/10 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 bg-gradient-to-r from-slate-50 via-white to-cyan-50/30 dark:from-slate-900/40 dark:via-slate-900 dark:to-cyan-950/20">
-        <div className="flex items-center gap-3">
-          <div className="p-2.5 rounded-xl bg-cyan-100 dark:bg-cyan-950/60 text-cyan-700 dark:text-cyan-400 border border-cyan-200 dark:border-cyan-800/40">
-            <Users className="w-5 h-5" />
+      {canViewReports && (
+        <div className="neu-flat p-4 rounded-2xl border border-slate-200/90 dark:border-white/10 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 bg-gradient-to-r from-slate-50 via-white to-cyan-50/30 dark:from-slate-900/40 dark:via-slate-900 dark:to-cyan-950/20">
+          <div className="flex items-center gap-3">
+            <div className="p-2.5 rounded-xl bg-cyan-100 dark:bg-cyan-950/60 text-cyan-700 dark:text-cyan-400 border border-cyan-200 dark:border-cyan-800/40">
+              <Users className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                Agent Ticket Resolution Status Breakdown
+                <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded bg-cyan-100 text-cyan-800 dark:bg-cyan-950/80 dark:text-cyan-300">
+                  Reports &amp; SLA Metrics
+                </span>
+              </h3>
+              <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                Per-technician resolution volumes, active queues, SLA rates, and CSV exports for {filterLabel} are accessible in Reports &amp; SLA Metrics.
+              </p>
+            </div>
           </div>
-          <div>
-            <h3 className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-              Agent Ticket Resolution Status Breakdown
-              <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded bg-cyan-100 text-cyan-800 dark:bg-cyan-950/80 dark:text-cyan-300">
-                Reports &amp; SLA Metrics
-              </span>
-            </h3>
-            <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
-              Per-technician resolution volumes, active queues, SLA rates, and CSV exports for {filterLabel} are accessible in Reports &amp; SLA Metrics.
-            </p>
-          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('reports')}
+            className="neu-btn-primary flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold rounded-xl cursor-pointer shadow-sm hover:scale-[1.02] transition-transform whitespace-nowrap"
+          >
+            <span>View Reports &amp; SLA Metrics</span>
+            <ArrowUpRight className="w-3.5 h-3.5" />
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={() => onNavigate('reports')}
-          className="neu-btn-primary flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold rounded-xl cursor-pointer shadow-sm hover:scale-[1.02] transition-transform whitespace-nowrap"
-        >
-          <span>View Reports &amp; SLA Metrics</span>
-          <ArrowUpRight className="w-3.5 h-3.5" />
-        </button>
-      </div>
+      )}
 
       {/* Main Two-Column Layout */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Left Column: Urgent Tickets (2 cols) */}
-        <div className="lg:col-span-2 space-y-5">
+        <div className={canViewEngineStatus || canViewAuditLogs ? 'lg:col-span-2 space-y-5' : 'lg:col-span-3 space-y-5'}>
           <div className="neu-flat p-5 rounded-2xl border border-slate-200/90 dark:border-white/10 space-y-3">
             <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-white/10">
               <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400" />
                 Critical &amp; At-Risk Incidents (SLA Priority)
               </h2>
-              <button
-                type="button"
-                onClick={() => onNavigate('tickets-critical')}
-                className="text-xs font-bold text-cyan-700 dark:text-cyan-400 hover:text-cyan-800 dark:hover:text-cyan-300 transition-colors flex items-center gap-1 cursor-pointer"
-              >
-                View all <ArrowUpRight className="w-3.5 h-3.5" />
-              </button>
+              {canViewTickets && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('tickets-critical')}
+                  className="text-xs font-bold text-cyan-700 dark:text-cyan-400 hover:text-cyan-800 dark:hover:text-cyan-300 transition-colors flex items-center gap-1 cursor-pointer"
+                >
+                  View all <ArrowUpRight className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
 
             <div className="divide-y divide-slate-200/80 dark:divide-white/5">
@@ -1342,62 +1380,68 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
         </div>
 
-        {/* Right Column: System Status & Audit Stream */}
-        <div className="space-y-5">
-          {/* Quick Integration / Health Tile */}
-          <div className="neu-flat p-5 rounded-2xl border border-slate-200/90 dark:border-white/10 space-y-3">
-            <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-              <Zap className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
-              ITSM Engine Status
-            </h2>
-            <div className="space-y-2.5 text-xs text-slate-700 dark:text-slate-300 font-medium">
-              <div className="flex items-center justify-between py-1.5 border-b border-slate-200 dark:border-white/5">
-                <span className="text-slate-600 dark:text-slate-400">Email Gateway (M365 / IMAP)</span>
-                <span className="text-emerald-700 dark:text-emerald-400 flex items-center gap-1 font-mono font-bold text-[11px]">
-                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" /> Connected
-                </span>
-              </div>
-              <div className="flex items-center justify-between py-1.5 border-b border-slate-200 dark:border-white/5">
-                <span className="text-slate-600 dark:text-slate-400">SLA Policy Daemon</span>
-                <span className="text-emerald-700 dark:text-emerald-400 flex items-center gap-1 font-mono font-bold text-[11px]">
-                  <span className="w-2 h-2 rounded-full bg-emerald-500" /> Active (24/7)
-                </span>
-              </div>
-              <div className="flex items-center justify-between py-1.5 border-b border-slate-200 dark:border-white/5">
-                <span className="text-slate-600 dark:text-slate-400">Report Filter Scope</span>
-                <span className="text-cyan-700 dark:text-cyan-400 font-mono font-bold text-[11px]">{filterLabel}</span>
-              </div>
-              <div className="flex items-center justify-between py-1.5">
-                <span className="text-slate-600 dark:text-slate-400">Tenant Isolation Scope</span>
-                <span className="text-slate-900 dark:text-slate-100 font-mono font-bold text-[11px]">Enforced</span>
-              </div>
-            </div>
-          </div>
-
-          {/* Live Audit Activity Stream */}
-          <div className="neu-flat p-5 rounded-2xl border border-slate-200/90 dark:border-white/10 space-y-3">
-            <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-              <Activity className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-              Live Audit Log
-            </h2>
-            <div className="space-y-3 max-h-72 overflow-y-auto custom-scrollbar pr-1">
-              {auditLogs.slice(0, 6).map((log) => (
-                <div key={log.id} className="text-xs pb-2 border-b border-slate-200 dark:border-white/5 last:border-0 space-y-0.5">
-                  <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400">
-                    <span className="font-bold text-slate-900 dark:text-slate-200">{log.actorName}</span>
-                    <span className="font-mono font-medium">{new Date(log.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+        {/* Right Column: System Status & Audit Stream (Role-gated) */}
+        {(canViewEngineStatus || canViewAuditLogs) && (
+          <div className="space-y-5">
+            {/* Quick Integration / Health Tile */}
+            {canViewEngineStatus && (
+              <div className="neu-flat p-5 rounded-2xl border border-slate-200/90 dark:border-white/10 space-y-3">
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Zap className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+                  ITSM Engine Status
+                </h2>
+                <div className="space-y-2.5 text-xs text-slate-700 dark:text-slate-300 font-medium">
+                  <div className="flex items-center justify-between py-1.5 border-b border-slate-200 dark:border-white/5">
+                    <span className="text-slate-600 dark:text-slate-400">Email Gateway (M365 / IMAP)</span>
+                    <span className="text-emerald-700 dark:text-emerald-400 flex items-center gap-1 font-mono font-bold text-[11px]">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" /> Connected
+                    </span>
                   </div>
-                  <div className="text-cyan-700 dark:text-cyan-400 font-mono font-bold text-[11px]">
-                    {log.action}
+                  <div className="flex items-center justify-between py-1.5 border-b border-slate-200 dark:border-white/5">
+                    <span className="text-slate-600 dark:text-slate-400">SLA Policy Daemon</span>
+                    <span className="text-emerald-700 dark:text-emerald-400 flex items-center gap-1 font-mono font-bold text-[11px]">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500" /> Active (24/7)
+                    </span>
                   </div>
-                  <div className="text-slate-700 dark:text-slate-300 line-clamp-1 text-[11px] font-medium">
-                    {log.details}
+                  <div className="flex items-center justify-between py-1.5 border-b border-slate-200 dark:border-white/5">
+                    <span className="text-slate-600 dark:text-slate-400">Report Filter Scope</span>
+                    <span className="text-cyan-700 dark:text-cyan-400 font-mono font-bold text-[11px]">{filterLabel}</span>
+                  </div>
+                  <div className="flex items-center justify-between py-1.5">
+                    <span className="text-slate-600 dark:text-slate-400">Tenant Isolation Scope</span>
+                    <span className="text-slate-900 dark:text-slate-100 font-mono font-bold text-[11px]">Enforced</span>
                   </div>
                 </div>
-              ))}
-            </div>
+              </div>
+            )}
+
+            {/* Live Audit Activity Stream */}
+            {canViewAuditLogs && (
+              <div className="neu-flat p-5 rounded-2xl border border-slate-200/90 dark:border-white/10 space-y-3">
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <Activity className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                  Live Audit Log
+                </h2>
+                <div className="space-y-3 max-h-72 overflow-y-auto custom-scrollbar pr-1">
+                  {auditLogs.slice(0, 6).map((log) => (
+                    <div key={log.id} className="text-xs pb-2 border-b border-slate-200 dark:border-white/5 last:border-0 space-y-0.5">
+                      <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400">
+                        <span className="font-bold text-slate-900 dark:text-slate-200">{log.actorName}</span>
+                        <span className="font-mono font-medium">{new Date(log.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                      </div>
+                      <div className="text-cyan-700 dark:text-cyan-400 font-mono font-bold text-[11px]">
+                        {log.action}
+                      </div>
+                      <div className="text-slate-700 dark:text-slate-300 line-clamp-1 text-[11px] font-medium">
+                        {log.details}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
-        </div>
+        )}
       </div>
     </div>
   );

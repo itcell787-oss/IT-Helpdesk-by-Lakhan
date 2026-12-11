@@ -28,6 +28,7 @@ import {
   AuditLog,
   User,
   TaskItem,
+  ServiceCatalogItem,
   WorkLog,
   SatisfactionSurvey,
   MailboxConnectionConfig,
@@ -383,6 +384,73 @@ export function getActor(req: Request): User {
   return users.find(u => u.role === 'superadmin') || users[0];
 }
 
+function sanitizeUserForClient(user: User): User {
+  const { password: _omittedPassword, ...safeUser } = user;
+  return safeUser;
+}
+
+function sanitizeOrgForClient(org: Organization, canSeeSecrets: boolean): Organization {
+  if (canSeeSecrets) return org;
+  const { preSharedKey: _omittedPsk, notes: _omittedNotes, ...rest } = org;
+  if (rest.systemSettings) {
+    const { preSharedKey: _omittedSettingsPsk, ...safeSettings } = rest.systemSettings;
+    return { ...rest, systemSettings: safeSettings };
+  }
+  return rest;
+}
+
+function isDeviceModelFieldKeyOrLabel(val?: string | null): boolean {
+  if (!val) return false;
+  const s = String(val).trim();
+  return (
+    /device\s*model|preferred\s*(device\s*)?model|laptop\s*model|assigned\s*device\s*model/i.test(s) ||
+    /^(f_)?(laptop_?model|device_?model|preferred_?(device_?)?model|assigned_?device_?model|model)$/i.test(s)
+  );
+}
+
+function sanitizePreferredDeviceModels(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const entry of raw) {
+    const cleaned = typeof entry === 'string' ? entry.trim().slice(0, 120) : '';
+    if (cleaned && !seen.has(cleaned.toLowerCase())) {
+      seen.add(cleaned.toLowerCase());
+      result.push(cleaned);
+    }
+  }
+  return result;
+}
+
+function normalizeServiceCatalogItem(item: ServiceCatalogItem): ServiceCatalogItem {
+  const legacyModelOptions: string[] = [];
+  const remainingFields: NonNullable<ServiceCatalogItem['fields']> = [];
+  for (const field of item.fields || []) {
+    if (field.technicianOnly || isDeviceModelFieldKeyOrLabel(field.id) || isDeviceModelFieldKeyOrLabel(field.label)) {
+      if (Array.isArray(field.options)) {
+        legacyModelOptions.push(...field.options);
+      }
+      continue;
+    }
+    remainingFields.push(field);
+  }
+  const hasExplicitModels = Array.isArray(item.preferredDeviceModels);
+  const preferredDeviceModels = sanitizePreferredDeviceModels(
+    hasExplicitModels ? item.preferredDeviceModels : legacyModelOptions
+  );
+  return {
+    ...item,
+    preferredDeviceModels,
+    fields: remainingFields,
+  };
+}
+
+function canActorAssignDeviceModel(actor?: User | null): boolean {
+  if (!actor) return false;
+  if (actor.role === 'superadmin' || actor.role === 'admin' || actor.role === 'technician') return true;
+  return false;
+}
+
 // Helper to log audit events
 function logAudit(
   actor: User,
@@ -602,11 +670,12 @@ apiRouter.get('/session', (req: Request, res: Response) => {
   // By default, if no active session exists (unauthenticated guest or signed out), return user: null
   // Guest Portal is the default homepage
   const currentOrg = (currentUser && organizations.find(o => o.id === currentUser.organizationId)) || organizations[0];
+  const canSeeSecrets = Boolean(currentUser && (currentUser.role === 'superadmin' || currentUser.role === 'admin'));
 
   res.json({
-    user: currentUser,
-    organization: currentOrg,
-    availableUsers: users,
+    user: currentUser ? sanitizeUserForClient(currentUser) : null,
+    organization: currentOrg ? sanitizeOrgForClient(currentOrg, canSeeSecrets) : null,
+    availableUsers: users.map(sanitizeUserForClient),
     sessionToken: currentUser ? token : null,
     ...(revoked ? { sessionRevoked: true } : {}),
   });
@@ -809,6 +878,14 @@ apiRouter.post('/auth/set-password-psk', (req: Request, res: Response) => {
 });
 
 apiRouter.post('/session/switch', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to switch sessions.' });
+  }
+  if (actor.role !== 'superadmin') {
+    return res.status(403).json({ error: 'Access denied: Only Super Administrators can switch active user sessions.' });
+  }
+
   const { userId } = req.body;
   const users = db.get('users');
   const user = users.find(u => u.id === userId);
@@ -850,14 +927,15 @@ apiRouter.post('/session/switch', (req: Request, res: Response) => {
   user.lastSeenAt = switchNowIso;
   db.set('users', users);
 
-  logAudit(user, 'auth.switch_user', 'auth', user.id, `Session switched to ${user.name} (${user.role})`);
+  logAudit(actor, 'auth.switch_user', 'auth', user.id, `Session switched to ${user.name} (${user.role})`);
 
   const organizations = db.get('organizations');
   const org = organizations.find(o => o.id === user.organizationId) || organizations[0];
+  const canSeeSecrets = user.role === 'superadmin' || user.role === 'admin';
 
   res.json({
-    user,
-    organization: org,
+    user: sanitizeUserForClient(user),
+    organization: org ? sanitizeOrgForClient(org, canSeeSecrets) : null,
     sessionToken: token,
   });
 });
@@ -878,11 +956,14 @@ const DEFAULT_TICKET_SUBMISSION_FORM_CONFIG = {
 };
 
 apiRouter.get('/system-settings', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  const canSeeSecrets = Boolean(actor && (actor.role === 'superadmin' || actor.role === 'admin'));
   const organizations = db.get('organizations');
   const org = organizations[0];
-  const settings = (org?.systemSettings || {}) as Record<string, any>;
+  const rawSettings = (org?.systemSettings || {}) as Record<string, any>;
+  const { preSharedKey: storedPsk, ...publicSettings } = rawSettings;
   const gwConfig = db.get('defaultGatewayConfig');
-  const isEmailInboundEnabled = gwConfig?.enableInboundTicketGeneration !== false && settings.enableInboundTicketGeneration !== false;
+  const isEmailInboundEnabled = gwConfig?.enableInboundTicketGeneration !== false && rawSettings.enableInboundTicketGeneration !== false;
   res.json({
     requireOtpForTicketSubmission: false,
     enableTicketRating: true,
@@ -890,23 +971,25 @@ apiRouter.get('/system-settings', (req: Request, res: Response) => {
     enableInboundTicketGeneration: isEmailInboundEnabled,
     enableOutboundReplyNotification: gwConfig?.enableOutboundReplyNotification !== false,
     categoryAutoAssignRules: {},
-    preSharedKey: 'Sports@9433',
     defaultCurrency: '₹',
-    ...settings,
+    ...publicSettings,
+    ...(canSeeSecrets ? { preSharedKey: storedPsk || 'Sports@9433' } : {}),
     ticketSubmissionFormConfig: {
       ...DEFAULT_TICKET_SUBMISSION_FORM_CONFIG,
-      ...(settings.ticketSubmissionFormConfig || {}),
+      ...(rawSettings.ticketSubmissionFormConfig || {}),
     },
   });
 });
 
 apiRouter.patch('/system-settings', (req: Request, res: Response) => {
-  const users = db.get('users');
-  const actor = getOptionalActor(req) || (db.get('currentUserId') ? users.find((u: User) => u.id === db.get('currentUserId')) : null) || users[0];
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to modify system settings.' });
+  }
 
-  const canUpdate = actor.role === 'superadmin' || actor.role === 'admin' || actor.role === 'manager' || actor.privileges?.canManageAssets;
+  const canUpdate = actor.role === 'superadmin' || actor.role === 'admin';
   if (!canUpdate) {
-    return res.status(403).json({ error: 'Only Administrators and Asset Managers can modify helpdesk system settings.' });
+    return res.status(403).json({ error: 'Access denied: Only Super Administrators and Administrators can modify helpdesk system settings.' });
   }
 
   const organizations = db.get('organizations');
@@ -966,15 +1049,22 @@ apiRouter.patch('/system-settings', (req: Request, res: Response) => {
 
 apiRouter.patch('/users/:id/privileges', (req: Request, res: Response) => {
   const { id } = req.params;
-  const actor = getActor(req);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to manage user privileges.' });
+  }
 
   if (actor.role !== 'superadmin' && actor.role !== 'admin') {
-    return res.status(403).json({ error: 'Only Super Administrators can manage admin access levels and privileges.' });
+    return res.status(403).json({ error: 'Only Super Administrators and Administrators can manage access levels and privileges.' });
   }
 
   const users = db.get('users');
   const idx = users.findIndex(u => u.id === id);
   if (idx === -1) return res.status(404).json({ error: 'User not found' });
+
+  if ((users[idx].role === 'superadmin' || users[idx].role === 'manager') && actor.role !== 'superadmin') {
+    return res.status(403).json({ error: 'Only Super Administrators can modify Super Admin or Team Manager privileges.' });
+  }
 
   const currentPrivileges = users[idx].privileges || {
     canManageTickets: users[idx].role !== 'inventory_manager' && users[idx].role !== 'auditor',
@@ -1015,14 +1105,14 @@ apiRouter.patch('/users/:id/privileges', (req: Request, res: Response) => {
   db.set('users', users);
   logAudit(actor, 'user.privileges_updated', 'user', id, `Updated access privileges for ${users[idx].name} (${users[idx].role}): Tickets=${users[idx].privileges?.canManageTickets}, Del=${users[idx].privileges?.canDeleteTickets}, Assets=${users[idx].privileges?.canManageAssets}, KB=${users[idx].privileges?.canManageKnowledgeBase}, Approvals=${users[idx].privileges?.canManageApprovals}, Seating=${users[idx].privileges?.canManageSeating}`);
 
-  res.json(users[idx]);
+  res.json(sanitizeUserForClient(users[idx]));
 });
 
 apiRouter.get('/users', (req: Request, res: Response) => {
   const users = db.get('users') || [];
   const userDeskMap = buildUserSeatingDeskMap();
   const enriched = users.map((u) => ({
-    ...u,
+    ...sanitizeUserForClient(u),
     assignedDeskNo: userDeskMap.get(u.id) || u.assignedDeskNo,
   }));
   res.json(enriched);
@@ -1030,9 +1120,12 @@ apiRouter.get('/users', (req: Request, res: Response) => {
 
 apiRouter.post('/users', (req: Request, res: Response) => {
   const users = db.get('users');
-  const actor = getOptionalActor(req) || getActor(req);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to create user accounts.' });
+  }
 
-  if (!actor || (actor.role !== 'superadmin' && actor.role !== 'admin')) {
+  if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Only Administrators and Super Administrators can create user accounts.' });
   }
 
@@ -1125,7 +1218,7 @@ apiRouter.post('/users', (req: Request, res: Response) => {
 
   db.set('users', [...users, newUser]);
   logAudit(actor, 'user.created', 'user', newUser.id, `Created user ${newUser.name} with role ${newUser.role} (Team: ${newUser.team || 'N/A'})`);
-  res.status(201).json(newUser);
+  res.status(201).json(sanitizeUserForClient(newUser));
 });
 
 const ALLOWED_AVATAR_MIME_TYPES = new Set([
@@ -1356,6 +1449,14 @@ apiRouter.patch('/users/:id', async (req: Request, res: Response) => {
     return res.status(403).json({ error: 'Permission denied to edit this profile.' });
   }
 
+  // Super Admin accounts (and promoting/demoting to Super Admin) are strictly restricted to Super Admin
+  const touchesSuperadminRole = oldUser.role === 'superadmin' || updates.role === 'superadmin';
+  if (touchesSuperadminRole && actor.role !== 'superadmin') {
+    return res.status(403).json({
+      error: 'Only Super Administrators can edit or assign Super Admin accounts.',
+    });
+  }
+
   // Team Manager accounts (and promoting/demoting to Team Manager) are managed strictly by Super Admin
   const touchesManagerRole = oldUser.role === 'manager' || updates.role === 'manager';
   if (touchesManagerRole && !isSelf && actor.role !== 'superadmin') {
@@ -1399,9 +1500,21 @@ apiRouter.patch('/users/:id', async (req: Request, res: Response) => {
     }
   }
 
+  // Non-admin self-updates can only change safe personal profile fields (never role, privileges, status, org, or attendance config)
+  const effectiveUpdates = !isAdmin && isSelf
+    ? {
+        ...(typeof updates.name === 'string' && updates.name.trim() ? { name: updates.name.trim() } : {}),
+        ...(typeof updates.email === 'string' && updates.email.trim() ? { email: updates.email.trim() } : {}),
+        ...(updates.phone !== undefined ? { phone: typeof updates.phone === 'string' ? updates.phone.trim() : '' } : {}),
+        ...(updates.title !== undefined ? { title: typeof updates.title === 'string' ? updates.title.trim() : '' } : {}),
+        ...(updates.departmentId !== undefined ? { departmentId: updates.departmentId } : {}),
+        ...(updates.locationId !== undefined ? { locationId: updates.locationId } : {}),
+      }
+    : updates;
+
   const updatedUser: User = {
     ...oldUser,
-    ...updates,
+    ...effectiveUpdates,
     role: (!isAdmin && isSelf) ? oldUser.role : (updates.role || oldUser.role),
     privileges: (!isAdmin && isSelf)
       ? oldUser.privileges
@@ -1433,7 +1546,7 @@ apiRouter.patch('/users/:id', async (req: Request, res: Response) => {
     `Updated profile for ${updatedUser.name} (${updatedUser.email}) - Title/Post: ${updatedUser.title || 'N/A'}`
   );
 
-  res.json(updatedUser);
+  res.json(sanitizeUserForClient(updatedUser));
 });
 
 apiRouter.post('/users/:id/reset-password', (req: Request, res: Response) => {
@@ -1444,16 +1557,23 @@ apiRouter.post('/users/:id/reset-password', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'New password must be at least 6 characters long.' });
   }
 
-  const actor = getActor(req);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to reset account passwords.' });
+  }
   const users = db.get('users');
 
   if (actor.role !== 'superadmin' && actor.role !== 'admin') {
-    return res.status(403).json({ error: 'Access denied: Only Super Administrators can reset account passwords.' });
+    return res.status(403).json({ error: 'Access denied: Only Super Administrators and Administrators can reset account passwords.' });
   }
 
   const targetIdx = users.findIndex(u => u.id === id);
   if (targetIdx === -1) {
     return res.status(404).json({ error: 'User not found' });
+  }
+
+  if (users[targetIdx].role === 'superadmin' && actor.role !== 'superadmin') {
+    return res.status(403).json({ error: 'Access denied: Only Super Administrators can reset a Super Admin password.' });
   }
 
   users[targetIdx].password = newPassword.trim();
@@ -1481,7 +1601,10 @@ apiRouter.post('/users/:id/change-password', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'New password must be at least 6 characters long.' });
   }
 
-  const actor = getActor(req);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to change password.' });
+  }
   const users = db.get('users');
 
   const targetIdx = users.findIndex(u => u.id === id);
@@ -1531,7 +1654,10 @@ apiRouter.delete('/users/:id', (req: Request, res: Response) => {
   const userToDelete = users.find(u => u.id === id);
   if (!userToDelete) return res.status(404).json({ error: 'User not found' });
 
-  const actor = getActor(req);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to remove user accounts.' });
+  }
 
   if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Only admins and superadmins can remove users or agents.' });
@@ -1782,12 +1908,15 @@ const computeOrganizationStorageStats = (org: Organization) => {
 };
 
 apiRouter.get('/organizations', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  const canSeeSecrets = Boolean(actor && (actor.role === 'superadmin' || actor.role === 'admin'));
   const organizations = db.get('organizations') || [];
   const enriched = organizations.map((org) => {
     const defaultQuota = org.plan === 'enterprise' ? 25600 : org.plan === 'professional' ? 10240 : 5120;
     const stats = computeOrganizationStorageStats(org);
+    const safeOrg = sanitizeOrgForClient(org, canSeeSecrets);
     return {
-      ...org,
+      ...safeOrg,
       status: org.status === 'suspended' ? 'suspended' : 'active',
       storageQuotaMb: typeof org.storageQuotaMb === 'number' && Number.isFinite(org.storageQuotaMb) && org.storageQuotaMb >= 100 ? org.storageQuotaMb : defaultQuota,
       storageUsedMb: stats.storageUsedMb,
@@ -2158,7 +2287,10 @@ apiRouter.get('/teams', (req: Request, res: Response) => {
 });
 
 apiRouter.post('/teams', (req: Request, res: Response) => {
-  const actor = getActor(req);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to create teams/groups.' });
+  }
   if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Only administrators can create teams/groups.' });
   }
@@ -2184,7 +2316,10 @@ apiRouter.post('/teams', (req: Request, res: Response) => {
 });
 
 apiRouter.patch('/teams/:id', (req: Request, res: Response) => {
-  const actor = getActor(req);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to modify teams/groups.' });
+  }
   if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Only administrators can modify teams/groups.' });
   }
@@ -2211,7 +2346,10 @@ apiRouter.patch('/teams/:id', (req: Request, res: Response) => {
 });
 
 apiRouter.delete('/teams/:id', (req: Request, res: Response) => {
-  const actor = getActor(req);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to delete teams/groups.' });
+  }
   if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Only administrators can delete teams/groups.' });
   }
@@ -2499,6 +2637,25 @@ apiRouter.get('/tickets/:id', (req: Request, res: Response) => {
 
   const { status: slaStat, breachReason } = evaluateSlaStatus(cleanTicket);
   const updatedTicket = { ...cleanTicket, slaStatus: slaStat, slaBreachReason: breachReason };
+
+  // Enrich live preferredDeviceModels list from matching Service Catalog offering for technician assignment
+  const allCatalogItems = (db.get('serviceCatalog') || []).map(normalizeServiceCatalogItem);
+  const matchedCatalogItem =
+    (updatedTicket.catalogItemId && allCatalogItems.find((c) => c.id === updatedTicket.catalogItemId)) ||
+    allCatalogItems.find(
+      (c) =>
+        updatedTicket.subject?.toLowerCase().includes(c.title.toLowerCase()) ||
+        (updatedTicket.channel === 'service_catalog' &&
+          updatedTicket.category?.toLowerCase() === c.category?.toLowerCase() &&
+          (c.preferredDeviceModels?.length || 0) > 0)
+    );
+  if (matchedCatalogItem) {
+    if (!updatedTicket.catalogItemId) updatedTicket.catalogItemId = matchedCatalogItem.id;
+    if (matchedCatalogItem.preferredDeviceModels && matchedCatalogItem.preferredDeviceModels.length > 0) {
+      updatedTicket.preferredDeviceModels = matchedCatalogItem.preferredDeviceModels;
+    }
+  }
+
   const allSurveys = db.get('surveys') || [];
   const matchedSurvey = allSurveys.find(s => s.ticketId === id);
   if (matchedSurvey && !updatedTicket.satisfactionRating) {
@@ -2516,10 +2673,10 @@ apiRouter.get('/tickets/:id', (req: Request, res: Response) => {
     : allComments.filter(c => c.ticketId === id && !c.isInternal);
 
   const allTasks = db.get('tasks') || [];
-  const tasks = allTasks.filter(t => t.ticketId === id);
+  const tasks = isAgent ? allTasks.filter(t => t.ticketId === id) : [];
 
   const allWorkLogs = db.get('workLogs') || [];
-  const workLogs = allWorkLogs.filter(w => w.ticketId === id);
+  const workLogs = isAgent ? allWorkLogs.filter(w => w.ticketId === id) : [];
 
   const allAuditLogs = db.get('auditLogs') || [];
   const auditLogs = isAgent
@@ -2782,9 +2939,13 @@ apiRouter.patch('/tickets/:id', async (req: Request, res: Response) => {
 
   const users = db.get('users');
   const rawUpdates = req.body || {};
-  const fallbackActorId = typeof rawUpdates._actorUserId === 'string' ? rawUpdates._actorUserId : '';
-  const optionalActor = getOptionalActor(req) || (fallbackActorId ? users.find((u) => u.id === fallbackActorId) || null : null);
-  const actor = optionalActor || getActor(req);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to update tickets.' });
+  }
+  if (actor.role === 'auditor') {
+    return res.status(403).json({ error: 'Access denied: Auditors have read-only access and cannot modify tickets.' });
+  }
   if (actor.role === 'inventory_manager' && actor.privileges?.canManageTickets !== true) {
     return res.status(403).json({ error: 'Access denied: Inventory managers cannot modify tickets without ticket management privilege.' });
   }
@@ -2792,6 +2953,47 @@ apiRouter.patch('/tickets/:id', async (req: Request, res: Response) => {
   const oldTicket = tickets[idx];
   const updates = { ...rawUpdates };
   delete updates._actorUserId;
+
+  // Device Model Assignment is strictly reserved for IT Technicians, Admins, and Super Admins
+  const customFieldsPatch = updates.customFields && typeof updates.customFields === 'object' ? updates.customFields : null;
+  const customFieldModelKey = customFieldsPatch
+    ? Object.keys(customFieldsPatch).find((k) => isDeviceModelFieldKeyOrLabel(k))
+    : undefined;
+  const attemptedModelValue =
+    updates.assignedDeviceModel !== undefined
+      ? updates.assignedDeviceModel
+      : customFieldModelKey
+      ? customFieldsPatch[customFieldModelKey]
+      : undefined;
+  const existingModelValue =
+    oldTicket.assignedDeviceModel ??
+    (customFieldModelKey ? oldTicket.customFields?.[customFieldModelKey] : undefined);
+  const attemptsModelChange =
+    attemptedModelValue !== undefined &&
+    String(attemptedModelValue ?? '').trim() !== String(existingModelValue ?? '').trim();
+
+  if (attemptsModelChange && !canActorAssignDeviceModel(actor)) {
+    return res.status(403).json({
+      error: 'Access denied: Device model can only be decided and assigned by IT Technicians or Administrators.',
+    });
+  }
+  if (updates.assignedDeviceModel !== undefined) {
+    const cleanModel = typeof updates.assignedDeviceModel === 'string' ? updates.assignedDeviceModel.trim().slice(0, 120) : '';
+    updates.assignedDeviceModel = cleanModel || undefined;
+    updates.customFields = {
+      ...(oldTicket.customFields || {}),
+      ...(customFieldsPatch || {}),
+      ...(cleanModel ? { assignedDeviceModel: cleanModel } : {}),
+    };
+    if (!cleanModel) {
+      delete updates.customFields.assignedDeviceModel;
+    }
+  } else if (customFieldModelKey && attemptsModelChange) {
+    const cleanModel = typeof customFieldsPatch[customFieldModelKey] === 'string'
+      ? customFieldsPatch[customFieldModelKey].trim().slice(0, 120)
+      : '';
+    updates.assignedDeviceModel = cleanModel || undefined;
+  }
 
   const actorRoleLabelMap: Record<string, string> = {
     requester: 'Requester',
@@ -2857,8 +3059,18 @@ apiRouter.patch('/tickets/:id', async (req: Request, res: Response) => {
     }
   }
 
-  // Team Manager restrictions: Can only view and close tickets belonging to their team/group
+  // Team Manager restrictions: Can only view and close tickets belonging to their team/group (if ticket access enabled)
   if (actor.role === 'manager') {
+    const privs = actor.privileges;
+    const managerTicketsEnabled =
+      privs?.canViewTickets === true ||
+      (privs?.canViewTickets !== false &&
+        (!Array.isArray(privs?.allowedViews) || privs.allowedViews.includes('tickets')) &&
+        privs?.canManageTickets !== false);
+    if (!managerTicketsEnabled) {
+      return res.status(403).json({ error: 'Access denied: Ticket access is disabled for your Team Manager account.' });
+    }
+
     const teams = db.get('teams') || [];
     const myManagedTeams = teams.filter(tm => tm.managerId === actor.id || tm.managerEmail?.toLowerCase() === actor.email.toLowerCase());
     const myManagedTeamIds = new Set(myManagedTeams.map(tm => tm.id));
@@ -2884,7 +3096,19 @@ apiRouter.patch('/tickets/:id', async (req: Request, res: Response) => {
     }
 
     // Manager can ONLY close the ticket (status: 'closed' or 'resolved')
-    const allowedKeys = new Set(['status', 'resolutionCode', 'resolutionSummary', 'closedAt', 'resolvedAt']);
+    const allowedKeys = new Set([
+      'status',
+      'resolutionCode',
+      'resolutionSummary',
+      'closedAt',
+      'closedById',
+      'closedByName',
+      'closedByRole',
+      'resolvedAt',
+      'resolvedById',
+      'resolvedByName',
+      'resolvedByRole',
+    ]);
     const attemptedKeys = Object.keys(updates);
     const hasDisallowedKey = attemptedKeys.some(k => !allowedKeys.has(k));
     if (hasDisallowedKey || (updates.status && updates.status !== 'closed' && updates.status !== 'resolved')) {
@@ -2892,12 +3116,36 @@ apiRouter.patch('/tickets/:id', async (req: Request, res: Response) => {
     }
   }
 
-  // If actor is requester, they cannot assign technicians or reassign organization
+  // Requester restrictions: can only modify their OWN ticket (close/resolve/reopen/satisfactionRating only)
   if (actor.role === 'requester') {
-    delete updates.assignedTechnicianId;
-    delete updates.assignedTechnicianName;
-    delete updates.organizationId;
-    delete updates.organizationName;
+    const isOwner =
+      oldTicket.requesterId === actor.id ||
+      (oldTicket.requesterEmail && actor.email && oldTicket.requesterEmail.toLowerCase() === actor.email.toLowerCase());
+    if (!isOwner) {
+      return res.status(403).json({ error: 'Access denied: You can only update your own tickets.' });
+    }
+    const requesterAllowedKeys = new Set([
+      'status',
+      'resolutionCode',
+      'resolutionSummary',
+      'closedAt',
+      'closedById',
+      'closedByName',
+      'closedByRole',
+      'resolvedAt',
+      'resolvedById',
+      'resolvedByName',
+      'resolvedByRole',
+      'satisfactionRating',
+    ]);
+    for (const k of Object.keys(updates)) {
+      if (!requesterAllowedKeys.has(k)) {
+        delete updates[k];
+      }
+    }
+    if (updates.status && !['open', 'resolved', 'closed'].includes(updates.status)) {
+      return res.status(403).json({ error: 'Access denied: Requesters can only close, resolve, or reopen their own ticket.' });
+    }
   }
 
   // If IT staff updates organizationId on a ticket, validate and sync organizationName
@@ -3075,6 +3323,32 @@ apiRouter.patch('/tickets/:id', async (req: Request, res: Response) => {
     db.set('comments', [...comments, requesterActionComment]);
   }
 
+  // Append timeline note when IT Technician assigns or changes the device model
+  const deviceModelChanged =
+    (oldTicket.assignedDeviceModel || '') !== (updatedTicket.assignedDeviceModel || '');
+  if (deviceModelChanged && updatedTicket.assignedDeviceModel) {
+    const comments = db.get('comments') || [];
+    const modelAssignComment: TicketComment = {
+      id: `cmt-model-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ticketId: id,
+      authorId: actor.id,
+      authorName: actor.name,
+      authorEmail: actor.email,
+      authorRole: actor.role,
+      content: `Device Model assigned by ${actorRoleLabel} ${actor.name}: ${updatedTicket.assignedDeviceModel}`,
+      isInternal: false,
+      createdAt: new Date().toISOString(),
+    };
+    db.set('comments', [...comments, modelAssignComment]);
+    logAudit(
+      actor,
+      'ticket.device_model_assigned',
+      'ticket',
+      id,
+      `${actorRoleLabel} ${actor.name} assigned device model "${updatedTicket.assignedDeviceModel}" on ticket ${id}`
+    );
+  }
+
   const techAssigned =
     (!oldTicket.assignedTechnicianId && Boolean(updatedTicket.assignedTechnicianId)) ||
     (Boolean(oldTicket.assignedTechnicianId) &&
@@ -3120,7 +3394,10 @@ apiRouter.delete('/tickets/:id', (req: Request, res: Response) => {
     return res.status(404).json({ error: 'Ticket not found' });
   }
 
-  const actor = getActor(req);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to delete tickets.' });
+  }
   if (actor.role === 'inventory_manager' && actor.privileges?.canDeleteTickets !== true) {
     return res.status(403).json({ error: 'Access denied: Inventory managers cannot delete tickets without delete ticket privilege.' });
   }
@@ -3187,7 +3464,10 @@ apiRouter.post('/tickets/:id/comments', async (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Comment attachments exceed the 2 MB limit (max 2 MB total).' });
   }
 
-  const actor = getActor(req);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to comment on tickets.' });
+  }
 
   // Security: Requesters can only reply to their own tickets
   if (actor.role === 'requester') {
@@ -3197,7 +3477,7 @@ apiRouter.post('/tickets/:id/comments', async (req: Request, res: Response) => {
     }
   }
 
-  const cleanIsInternal = actor.role === 'requester' ? false : Boolean(isInternal);
+  const cleanIsInternal = actor.role === 'requester' || actor.role === 'manager' ? false : Boolean(isInternal);
 
   const comment: TicketComment = {
     id: `cmt-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
@@ -3292,6 +3572,12 @@ apiRouter.post('/tickets/:id/comments', async (req: Request, res: Response) => {
 // Tasks & Worklogs
 // -------------------------------------------------------------
 apiRouter.post('/tickets/:id/tasks', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor) return res.status(401).json({ error: 'Authentication required.' });
+  if (!['superadmin', 'admin', 'technician'].includes(actor.role)) {
+    return res.status(403).json({ error: 'Access denied: Only IT Support Staff can manage internal ticket subtasks.' });
+  }
+
   const { id } = req.params;
   const { title } = req.body;
   if (!title) return res.status(400).json({ error: 'Task title required' });
@@ -3309,6 +3595,12 @@ apiRouter.post('/tickets/:id/tasks', (req: Request, res: Response) => {
 });
 
 apiRouter.patch('/tickets/:id/tasks/:taskId', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor) return res.status(401).json({ error: 'Authentication required.' });
+  if (!['superadmin', 'admin', 'technician'].includes(actor.role)) {
+    return res.status(403).json({ error: 'Access denied: Only IT Support Staff can update internal ticket subtasks.' });
+  }
+
   const { taskId } = req.params;
   const { completed } = req.body;
   const tasks = db.get('tasks');
@@ -3322,16 +3614,18 @@ apiRouter.patch('/tickets/:id/tasks/:taskId', (req: Request, res: Response) => {
 });
 
 apiRouter.post('/tickets/:id/worklogs', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor) return res.status(401).json({ error: 'Authentication required.' });
+  if (!['superadmin', 'admin', 'technician'].includes(actor.role)) {
+    return res.status(403).json({ error: 'Access denied: Only IT Support Staff can log ticket work time.' });
+  }
+
   const { id } = req.params;
   const { minutes, notes, billable = false, date } = req.body;
 
   if (!minutes || minutes <= 0) {
     return res.status(400).json({ error: 'Valid minutes required' });
   }
-
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const actor = users.find(u => u.id === currentUserId) || users[0];
 
   const workLog: WorkLog = {
     id: `wl-${Date.now()}`,
@@ -3364,14 +3658,18 @@ apiRouter.post('/tickets/:id/worklogs', (req: Request, res: Response) => {
 // Bulk Ticket Actions
 // -------------------------------------------------------------
 apiRouter.post('/tickets/bulk', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor) return res.status(401).json({ error: 'Authentication required.' });
+  if (!['superadmin', 'admin', 'technician'].includes(actor.role)) {
+    return res.status(403).json({ error: 'Access denied: Only IT Support Staff can perform bulk ticket actions.' });
+  }
+
   const { ticketIds, action, value } = req.body;
   if (!Array.isArray(ticketIds) || ticketIds.length === 0) {
     return res.status(400).json({ error: 'ticketIds array required' });
   }
 
-  const currentUserId = db.get('currentUserId');
   const users = db.get('users');
-  const actor = users.find(u => u.id === currentUserId) || users[0];
 
   const tickets = db.get('tickets');
   let count = 0;
@@ -3488,11 +3786,14 @@ apiRouter.get('/assets', (req: Request, res: Response) => {
 
 apiRouter.post('/assets', (req: Request, res: Response) => {
   const assets = db.get('assets') || [];
-  const actor = getActor(req);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to register assets.' });
+  }
 
-  // Team managers have no asset management rights
-  if (actor.role === 'manager') {
-    return res.status(403).json({ error: 'Access denied: Team managers have read-only view of team inventory without management rights.' });
+  // Team managers and auditors have no asset management rights
+  if (actor.role === 'manager' || actor.role === 'auditor') {
+    return res.status(403).json({ error: 'Access denied: Team managers and auditors have read-only view of inventory without management rights.' });
   }
   const organizations = db.get('organizations') || [];
   const primaryOrg = organizations.find(o => o.id === (req.body.organizationId || actor.organizationId)) || organizations[0];
@@ -3588,15 +3889,39 @@ apiRouter.patch('/assets/:id', (req: Request, res: Response) => {
   const idx = assets.findIndex(a => a.id === id);
   if (idx === -1) return res.status(404).json({ error: 'Asset not found' });
 
-  const actor = getActor(req);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to update assets.' });
+  }
 
-  // Team managers have no asset management rights
-  if (actor.role === 'manager') {
-    return res.status(403).json({ error: 'Access denied: Team managers have read-only view of team inventory without management rights.' });
+  // Team managers and auditors have no asset management rights
+  if (actor.role === 'manager' || actor.role === 'auditor') {
+    return res.status(403).json({ error: 'Access denied: Team managers and auditors have read-only view of inventory without management rights.' });
   }
 
   let updates = { ...req.body };
   const existingAsset = assets[idx];
+
+  // Requesters can only update limited details of their own assigned asset when self-service is enabled
+  if (actor.role === 'requester') {
+    const organizations = db.get('organizations') || [];
+    const primaryOrg = organizations.find(o => o.id === (existingAsset.organizationId || actor.organizationId)) || organizations[0];
+    const allowSelfService = primaryOrg?.systemSettings?.allowRequesterAssetSelfService !== false;
+    const isOwner = existingAsset.assignedUserId === actor.id || existingAsset.assignedToUserId === actor.id;
+    if (!allowSelfService || !isOwner) {
+      return res.status(403).json({ error: 'Access denied: Requesters cannot modify company inventory assets.' });
+    }
+    delete updates.purchaseCost;
+    delete updates.costStatus;
+    delete updates.costCurrency;
+    delete updates.assignedUserId;
+    delete updates.assignedUserName;
+    delete updates.assignedToUserId;
+    delete updates.assignedToUserName;
+    delete updates.organizationId;
+    delete updates.lifecycleStatus;
+    delete updates.status;
+  }
 
   // Normalize explicit null / empty string clearing for assigned user fields
   const hasAssignedIdField =
@@ -3680,11 +4005,14 @@ apiRouter.patch('/assets/:id', (req: Request, res: Response) => {
 apiRouter.delete('/assets/:id', (req: Request, res: Response) => {
   const { id } = req.params;
   const assets = db.get('assets') || [];
-  const actor = getActor(req);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to delete assets.' });
+  }
 
-  // Team managers have no asset management rights
-  if (actor.role === 'manager') {
-    return res.status(403).json({ error: 'Access denied: Team managers have read-only view of team inventory without management rights.' });
+  // Team managers and auditors have no asset management rights
+  if (actor.role === 'manager' || actor.role === 'auditor') {
+    return res.status(403).json({ error: 'Access denied: Team managers and auditors have read-only view of inventory without management rights.' });
   }
 
   const assetIdx = assets.findIndex(a => a.id === id);
@@ -3706,17 +4034,16 @@ apiRouter.delete('/assets/:id', (req: Request, res: Response) => {
 });
 
 apiRouter.post('/assets/bulk-update-status', (req: Request, res: Response) => {
-  const actor = getActor(req);
-  if (actor.role === 'manager') {
-    return res.status(403).json({ error: 'Access denied: Team managers do not have asset management rights.' });
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to bulk update assets.' });
+  }
+  if (actor.role === 'manager' || actor.role === 'auditor' || actor.role === 'requester') {
+    return res.status(403).json({ error: 'Access denied: You do not have asset management rights.' });
   }
   const { assetIds, status, assignedUserId, assignedUserName } = req.body;
   if (!Array.isArray(assetIds) || assetIds.length === 0 || !status) {
     return res.status(400).json({ error: 'assetIds array and status are required' });
-  }
-
-  if (actor.role === 'requester') {
-    return res.status(403).json({ error: 'Access denied: Requesters cannot update asset inventory.' });
   }
 
   const validStatus: Asset['lifecycleStatus'] =
@@ -3791,10 +4118,13 @@ apiRouter.post('/assets/bulk-delete', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'assetIds array is required' });
   }
 
-  const actor = getActor(req);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to delete assets.' });
+  }
 
-  if (actor.role === 'requester' || actor.role === 'manager') {
-    return res.status(403).json({ error: 'Access denied: Team managers and requesters cannot delete assets.' });
+  if (actor.role === 'requester' || actor.role === 'manager' || actor.role === 'auditor') {
+    return res.status(403).json({ error: 'Access denied: Team managers, auditors, and requesters cannot delete assets.' });
   }
 
   const assets = db.get('assets') || [];
@@ -3816,9 +4146,12 @@ apiRouter.post('/assets/bulk-create', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Maximum 300 assets can be batch added at once.' });
   }
 
-  const actor = getActor(req);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to register assets.' });
+  }
 
-  if (actor.role === 'requester' || actor.role === 'manager') {
+  if (actor.role === 'requester' || actor.role === 'manager' || actor.role === 'auditor') {
     return res.status(403).json({ error: 'Access denied: You do not have permission to register hardware assets.' });
   }
 
@@ -3868,12 +4201,13 @@ apiRouter.post('/assets/bulk-create', (req: Request, res: Response) => {
 // Knowledge Base
 // -------------------------------------------------------------
 apiRouter.get('/knowledge-base', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
   const articles = db.get('knowledgeArticles');
   const { search, category, publicOnly } = req.query;
 
   let filtered = [...articles];
 
-  if (publicOnly === 'true') {
+  if (publicOnly === 'true' || !actor || actor.role === 'requester') {
     filtered = filtered.filter(a => a.isPublic && a.status === 'published');
   }
 
@@ -3894,12 +4228,13 @@ apiRouter.get('/knowledge-base', (req: Request, res: Response) => {
 });
 
 apiRouter.post('/knowledge-base', (req: Request, res: Response) => {
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const actor = users.find(u => u.id === currentUserId) || users[0];
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to manage Knowledge Base articles.' });
+  }
 
-  // RBAC: Only Superadmin and Admin can modify knowledge base
-  if (actor.role !== 'superadmin' && actor.role !== 'admin') {
+  // RBAC: Only Superadmin, Admin, or explicitly authorized staff can modify knowledge base
+  if (actor.role !== 'superadmin' && actor.role !== 'admin' && actor.privileges?.canManageKnowledgeBase !== true) {
     return res.status(403).json({ error: 'Permission denied. Only Superadmins and Admins can create Knowledge Base articles.' });
   }
 
@@ -3929,11 +4264,12 @@ apiRouter.post('/knowledge-base', (req: Request, res: Response) => {
 
 apiRouter.patch('/knowledge-base/:id', (req: Request, res: Response) => {
   const { id } = req.params;
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const actor = users.find(u => u.id === currentUserId) || users[0];
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to modify Knowledge Base articles.' });
+  }
 
-  if (actor.role !== 'superadmin' && actor.role !== 'admin') {
+  if (actor.role !== 'superadmin' && actor.role !== 'admin' && actor.privileges?.canManageKnowledgeBase !== true) {
     return res.status(403).json({ error: 'Permission denied. Only Superadmins and Admins can modify Knowledge Base articles.' });
   }
 
@@ -3954,11 +4290,12 @@ apiRouter.patch('/knowledge-base/:id', (req: Request, res: Response) => {
 
 apiRouter.delete('/knowledge-base/:id', (req: Request, res: Response) => {
   const { id } = req.params;
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const actor = users.find(u => u.id === currentUserId) || users[0];
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to delete Knowledge Base articles.' });
+  }
 
-  if (actor.role !== 'superadmin' && actor.role !== 'admin') {
+  if (actor.role !== 'superadmin' && actor.role !== 'admin' && actor.privileges?.canManageKnowledgeBase !== true) {
     return res.status(403).json({ error: 'Permission denied. Only Superadmins and Admins can delete Knowledge Base articles.' });
   }
 
@@ -3974,9 +4311,7 @@ apiRouter.delete('/knowledge-base/:id', (req: Request, res: Response) => {
 apiRouter.post('/knowledge-base/:id/feedback', (req: Request, res: Response) => {
   const { id } = req.params;
   const { helpful } = req.body;
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const actor = currentUserId ? users.find((u) => u.id === currentUserId) : null;
+  const actor = getOptionalActor(req);
 
   if (!actor) {
     return res.status(401).json({
@@ -4027,20 +4362,22 @@ apiRouter.post('/knowledge-base/:id/feedback', (req: Request, res: Response) => 
 // Service Catalog & Approvals
 // -------------------------------------------------------------
 apiRouter.get('/service-catalog', (req: Request, res: Response) => {
-  res.json(db.get('serviceCatalog'));
+  const catalog = (db.get('serviceCatalog') || []).map(normalizeServiceCatalogItem);
+  res.json(catalog);
 });
 
 apiRouter.post('/service-catalog', (req: Request, res: Response) => {
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const actor = users.find(u => u.id === currentUserId) || users[0];
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to manage Service Catalog.' });
+  }
 
   if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Permission denied. Only Superadmins and Admins can manage Service Catalog.' });
   }
 
   const catalog = db.get('serviceCatalog');
-  const newItem = {
+  const rawItem: ServiceCatalogItem = {
     id: `cat-${Date.now()}`,
     title: req.body.title || 'New Service Offering',
     description: req.body.description || '',
@@ -4050,8 +4387,10 @@ apiRouter.post('/service-catalog', (req: Request, res: Response) => {
     requiresApproval: Boolean(req.body.requiresApproval),
     approverRole: req.body.approverRole || 'manager',
     defaultPriority: req.body.defaultPriority || 'normal',
-    fields: req.body.fields || [],
+    preferredDeviceModels: sanitizePreferredDeviceModels(req.body.preferredDeviceModels),
+    fields: Array.isArray(req.body.fields) ? req.body.fields : [],
   };
+  const newItem = normalizeServiceCatalogItem(rawItem);
 
   db.set('serviceCatalog', [...catalog, newItem]);
   logAudit(actor, 'catalog.created', 'setting', newItem.id, `Created service catalog item "${newItem.title}"`);
@@ -4060,9 +4399,10 @@ apiRouter.post('/service-catalog', (req: Request, res: Response) => {
 
 apiRouter.patch('/service-catalog/:id', (req: Request, res: Response) => {
   const { id } = req.params;
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const actor = users.find(u => u.id === currentUserId) || users[0];
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to manage Service Catalog.' });
+  }
 
   if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Permission denied. Only Superadmins and Admins can manage Service Catalog.' });
@@ -4072,10 +4412,14 @@ apiRouter.patch('/service-catalog/:id', (req: Request, res: Response) => {
   const idx = catalog.findIndex(c => c.id === id);
   if (idx === -1) return res.status(404).json({ error: 'Catalog item not found' });
 
-  catalog[idx] = {
+  const merged: ServiceCatalogItem = {
     ...catalog[idx],
     ...req.body,
+    ...(req.body.preferredDeviceModels !== undefined
+      ? { preferredDeviceModels: sanitizePreferredDeviceModels(req.body.preferredDeviceModels) }
+      : {}),
   };
+  catalog[idx] = normalizeServiceCatalogItem(merged);
 
   db.set('serviceCatalog', catalog);
   logAudit(actor, 'catalog.updated', 'setting', id, `Updated service catalog item "${catalog[idx].title}"`);
@@ -4084,9 +4428,10 @@ apiRouter.patch('/service-catalog/:id', (req: Request, res: Response) => {
 
 apiRouter.delete('/service-catalog/:id', (req: Request, res: Response) => {
   const { id } = req.params;
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const actor = users.find(u => u.id === currentUserId) || users[0];
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required to manage Service Catalog.' });
+  }
 
   if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Permission denied. Only Superadmins and Admins can manage Service Catalog.' });
@@ -4224,8 +4569,9 @@ function applyApprovalDecision(params: {
 apiRouter.post('/service-catalog/request', async (req: Request, res: Response) => {
   const { catalogItemId, formData, requesterId, requesterName, requesterEmail, requesterEmployeeCode } = req.body;
   const catalog = db.get('serviceCatalog');
-  const item = catalog.find(c => c.id === catalogItemId);
-  if (!item) return res.status(404).json({ error: 'Catalog item not found' });
+  const rawItem = catalog.find(c => c.id === catalogItemId);
+  if (!rawItem) return res.status(404).json({ error: 'Catalog item not found' });
+  const item = normalizeServiceCatalogItem(rawItem);
 
   const users = db.get('users');
   const optionalActor = getOptionalActor(req);
@@ -4260,6 +4606,13 @@ apiRouter.post('/service-catalog/request', async (req: Request, res: Response) =
     requesterUser.employeeCode ||
     (requesterUser.name?.toLowerCase().includes('lakhan') ? 'CBPL2045' : 'CBPL1010');
 
+  // Strip any user-submitted device model fields: device models are assigned strictly by IT Technicians
+  const sanitizedFormData: Record<string, any> = {};
+  for (const [k, v] of Object.entries(formData || {})) {
+    if (isDeviceModelFieldKeyOrLabel(k)) continue;
+    sanitizedFormData[k] = v;
+  }
+
   // Resolve the requester's respective reporting manager (if set and not 'NA')
   const requesterManagerId = requesterUser?.managerId ? String(requesterUser.managerId).trim() : '';
   const hasExplicitNoManager = requesterManagerId.toUpperCase() === 'NA';
@@ -4280,9 +4633,11 @@ apiRouter.post('/service-catalog/request', async (req: Request, res: Response) =
   const slaPolicies = db.get('slaPolicies');
   const { firstResponseDeadline, resolutionDeadline } = calculateSlaDeadlines(item.defaultPriority, slaPolicies);
 
-  const formattedDetails = Object.entries(formData || {})
-    .map(([k, v]) => `• ${k}: ${v}`)
-    .join('\n');
+  const detailLines = Object.entries(sanitizedFormData).map(([k, v]) => `• ${k}: ${v}`);
+  if ((item.preferredDeviceModels?.length || 0) > 0) {
+    detailLines.push('• Device Model: Pending IT Technician Assignment');
+  }
+  const formattedDetails = detailLines.join('\n');
 
   const isAssetOrHardware =
     item.category.toLowerCase().includes('hardware') ||
@@ -4330,7 +4685,10 @@ apiRouter.post('/service-catalog/request', async (req: Request, res: Response) =
     tags: isAssetOrHardware ? ['service-catalog', 'it-asset-request', 'manager-assigned'] : ['service-catalog', item.category.toLowerCase()],
     estimatedMinutes: item.estimatedHours * 60,
     actualMinutesSpent: 0,
-    customFields: formData || {},
+    customFields: sanitizedFormData,
+    catalogItemId: item.id,
+    assignedDeviceModel: undefined,
+    preferredDeviceModels: item.preferredDeviceModels && item.preferredDeviceModels.length > 0 ? item.preferredDeviceModels : undefined,
     slaStatus: 'within_target',
     slaFirstResponseDeadline: firstResponseDeadline,
     slaResolutionDeadline: resolutionDeadline,
@@ -4373,7 +4731,7 @@ apiRouter.post('/service-catalog/request', async (req: Request, res: Response) =
         catalogItemTitle: item.title,
         catalogItemCategory: item.category,
         estimatedHours: item.estimatedHours,
-        formData: formData || {},
+        formData: sanitizedFormData,
         managerName: targetApprover.name,
         managerEmail: targetApprover.email,
         requesterDepartment: requesterUser.departmentId || requesterUser.team,
@@ -4987,7 +5345,10 @@ apiRouter.get('/auth/otp/status', (req: Request, res: Response) => {
 // -------------------------------------------------------------
 apiRouter.get('/admin/mailboxes', (req: Request, res: Response) => {
   const actor = getOptionalActor(req);
-  if (actor && actor.role !== 'superadmin' && actor.role !== 'admin') {
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Access denied: Email Gateways & Mailbox Connectors are only visible to administrators.' });
   }
   res.json(db.get('adminMailboxes') || []);
@@ -4995,7 +5356,10 @@ apiRouter.get('/admin/mailboxes', (req: Request, res: Response) => {
 
 apiRouter.get('/admin/mailboxes/user/:userId', (req: Request, res: Response) => {
   const actor = getOptionalActor(req);
-  if (actor && actor.role !== 'superadmin' && actor.role !== 'admin') {
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Access denied: Email Gateways & Mailbox Connectors are only visible to administrators.' });
   }
   const { userId } = req.params;
@@ -5027,6 +5391,14 @@ apiRouter.get('/admin/mailboxes/user/:userId', (req: Request, res: Response) => 
 });
 
 apiRouter.post('/admin/mailboxes/user/:userId', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin' && actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Access denied: Only Administrators can configure helpdesk mailboxes.' });
+  }
+
   const { userId } = req.params;
   const mailboxes = db.get('adminMailboxes') || [];
   const idx = mailboxes.findIndex((m) => m.userId === userId);
@@ -5045,15 +5417,20 @@ apiRouter.post('/admin/mailboxes/user/:userId', (req: Request, res: Response) =>
   }
   db.set('adminMailboxes', mailboxes);
 
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const actor = users.find((u) => u.id === currentUserId) || users[0];
   logAudit(actor, 'admin.mailbox_configured', 'setting', userId, `Configured ${updatedConfig.incomingProtocol.toUpperCase()}/${updatedConfig.outgoingProtocol.toUpperCase()} mailbox for ${updatedConfig.userEmail}`);
 
   res.json(updatedConfig);
 });
 
 apiRouter.post('/admin/mailboxes/test', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin' && actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Access denied: Only Administrators can test mailbox connectors.' });
+  }
+
   const { incomingProtocol, incomingHost, incomingPort, outgoingProtocol, outgoingHost, outgoingPort, incomingUsername } = req.body;
   if (!incomingHost || !outgoingHost || !incomingUsername) {
     return res.status(400).json({ error: 'Host and username credentials are required.' });
@@ -5086,16 +5463,22 @@ apiRouter.post('/admin/mailboxes/test', (req: Request, res: Response) => {
 // Supports Gmail (Workspace with App Password), M365, Self-Hosted
 // -------------------------------------------------------------
 apiRouter.get('/email/default-gateway', (req: Request, res: Response) => {
-  const actor = getOptionalActor(req) || (db.get('currentUserId') ? db.get('users').find((u) => u.id === db.get('currentUserId')) : null);
-  if (!actor || (actor.role !== 'superadmin' && actor.role !== 'admin')) {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Forbidden: Default email gateway configuration is only visible to Administrators.' });
   }
   res.json(db.get('defaultGatewayConfig'));
 });
 
 apiRouter.post('/email/default-gateway', (req: Request, res: Response) => {
-  const actor = getOptionalActor(req) || (db.get('currentUserId') ? db.get('users').find((u) => u.id === db.get('currentUserId')) : null);
-  if (!actor || (actor.role !== 'superadmin' && actor.role !== 'admin')) {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Forbidden: Only Administrators can configure the default email gateway.' });
   }
 
@@ -5175,8 +5558,11 @@ apiRouter.post('/email/default-gateway', (req: Request, res: Response) => {
 });
 
 apiRouter.post('/email/inbound-toggle', (req: Request, res: Response) => {
-  const actor = getOptionalActor(req) || (db.get('currentUserId') ? db.get('users').find((u) => u.id === db.get('currentUserId')) : null);
-  if (!actor || (actor.role !== 'superadmin' && actor.role !== 'admin')) {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Forbidden: Only Administrators can toggle email ticket generation.' });
   }
 
@@ -5228,8 +5614,11 @@ apiRouter.post('/email/inbound-toggle', (req: Request, res: Response) => {
 });
 
 apiRouter.post('/email/default-gateway/test', async (req: Request, res: Response) => {
-  const actor = getOptionalActor(req) || (db.get('currentUserId') ? db.get('users').find((u) => u.id === db.get('currentUserId')) : null);
-  if (!actor || (actor.role !== 'superadmin' && actor.role !== 'admin')) {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Forbidden: Only Administrators can test the default email gateway.' });
   }
 
@@ -5273,8 +5662,11 @@ apiRouter.post('/email/default-gateway/test', async (req: Request, res: Response
 });
 
 apiRouter.post('/email/default-gateway/poll', async (req: Request, res: Response) => {
-  const actor = getOptionalActor(req) || (db.get('currentUserId') ? db.get('users').find((u) => u.id === db.get('currentUserId')) : null);
-  if (!actor || (actor.role !== 'superadmin' && actor.role !== 'admin' && actor.role !== 'technician')) {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin' && actor.role !== 'admin' && actor.role !== 'technician') {
     return res.status(403).json({ error: 'Forbidden: Only IT staff can poll the email gateway.' });
   }
 
@@ -5411,8 +5803,11 @@ apiRouter.post(['/email/inbound', '/email/webhook'], async (req: Request, res: R
 });
 
 apiRouter.post('/email/deduplicate', (req: Request, res: Response) => {
-  const actor = getOptionalActor(req) || (db.get('currentUserId') ? db.get('users').find((u) => u.id === db.get('currentUserId')) : null);
-  if (!actor || (actor.role !== 'superadmin' && actor.role !== 'admin')) {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Forbidden: Only administrators can trigger ticket deduplication.' });
   }
 
@@ -5433,6 +5828,13 @@ apiRouter.post('/email/deduplicate', (req: Request, res: Response) => {
 });
 
 apiRouter.get('/email/delivery-logs', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin' && actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Forbidden: Email delivery logs are only visible to Administrators.' });
+  }
   res.json(emailService.getDeliveryLogs());
 });
 
@@ -5440,8 +5842,11 @@ apiRouter.get('/email/delivery-logs', (req: Request, res: Response) => {
 // Database Backup, Snapshot & Disaster Recovery Management
 // -------------------------------------------------------------
 apiRouter.get('/system/backups', (req: Request, res: Response) => {
-  const actor = getOptionalActor(req) || (db.get('currentUserId') ? db.get('users').find((u) => u.id === db.get('currentUserId')) : null);
-  if (!actor || actor.role !== 'superadmin') {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin') {
     return res.status(403).json({ error: 'Forbidden: Only Super Administrator can inspect database backups.' });
   }
   res.json({
@@ -5454,8 +5859,11 @@ apiRouter.get('/system/backups', (req: Request, res: Response) => {
 });
 
 apiRouter.post('/system/backups/create', (req: Request, res: Response) => {
-  const actor = getOptionalActor(req) || (db.get('currentUserId') ? db.get('users').find((u) => u.id === db.get('currentUserId')) : null);
-  if (!actor || actor.role !== 'superadmin') {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin') {
     return res.status(403).json({ error: 'Forbidden: Only Super Administrator can create database snapshots.' });
   }
   const { label } = req.body;
@@ -5470,8 +5878,11 @@ apiRouter.post('/system/backups/create', (req: Request, res: Response) => {
 });
 
 apiRouter.post('/system/backups/restore', (req: Request, res: Response) => {
-  const actor = getOptionalActor(req) || (db.get('currentUserId') ? db.get('users').find((u) => u.id === db.get('currentUserId')) : null);
-  if (!actor || actor.role !== 'superadmin') {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin') {
     return res.status(403).json({ error: 'Forbidden: Only Super Administrator can restore database backups.' });
   }
   const { filename } = req.body;
@@ -5495,8 +5906,11 @@ apiRouter.post('/system/backups/restore', (req: Request, res: Response) => {
 });
 
 apiRouter.get('/system/database/download', (req: Request, res: Response) => {
-  const actor = getOptionalActor(req) || (db.get('currentUserId') ? db.get('users').find((u) => u.id === db.get('currentUserId')) : null);
-  if (!actor || actor.role !== 'superadmin') {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin') {
     return res.status(403).json({ error: 'Forbidden: Only Super Administrator can download the database.' });
   }
   const rawData = JSON.stringify(db.getRawData(), null, 2);
@@ -5506,8 +5920,11 @@ apiRouter.get('/system/database/download', (req: Request, res: Response) => {
 });
 
 apiRouter.post('/system/database/upload', (req: Request, res: Response) => {
-  const actor = getOptionalActor(req) || (db.get('currentUserId') ? db.get('users').find((u) => u.id === db.get('currentUserId')) : null);
-  if (!actor || actor.role !== 'superadmin') {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin') {
     return res.status(403).json({ error: 'Forbidden: Only Super Administrator can upload database backups.' });
   }
   const { jsonContent } = req.body;
@@ -5629,9 +6046,12 @@ apiRouter.get('/sla-policies', (req: Request, res: Response) => {
 // SLA Timers - Superadmin Only Management
 const handleUpdateSlaPolicy = (req: Request, res: Response) => {
   const { id } = req.params;
-  const actor = getOptionalActor(req) || getActor(req);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
 
-  if (!actor || actor.role !== 'superadmin') {
+  if (actor.role !== 'superadmin') {
     return res.status(403).json({
       error: 'Access denied: SLA targets and timers are strictly managed and decided by the Super Administrator only.',
     });
@@ -5672,11 +6092,12 @@ apiRouter.put('/sla-policies/:id', handleUpdateSlaPolicy);
 
 // Superadmin Old Tickets Purge by Date Range
 apiRouter.post('/superadmin/tickets/purge', (req: Request, res: Response) => {
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const actor = currentUserId ? users.find((u) => u.id === currentUserId) : null;
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
 
-  if (!actor || actor.role !== 'superadmin') {
+  if (actor.role !== 'superadmin') {
     return res.status(403).json({
       error: 'Access denied: Only Super Administrator can permanently purge old tickets to reclaim storage space.',
     });
@@ -5737,13 +6158,21 @@ apiRouter.post('/superadmin/tickets/purge', (req: Request, res: Response) => {
 });
 
 apiRouter.get('/automation-rules', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (!['superadmin', 'admin', 'technician', 'auditor'].includes(actor.role)) {
+    return res.status(403).json({ error: 'Access denied: Automation rules are restricted to IT Administrators and Support Staff.' });
+  }
   res.json(db.get('automationRules'));
 });
 
 apiRouter.post('/automation-rules', (req: Request, res: Response) => {
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const actor = users.find(u => u.id === currentUserId) || users[0];
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
 
   // RBAC: superadmin or admin can create automation rules
   if (actor.role !== 'superadmin' && actor.role !== 'admin') {
@@ -5794,9 +6223,10 @@ apiRouter.post('/automation-rules', (req: Request, res: Response) => {
 });
 
 apiRouter.put('/automation-rules/:id', (req: Request, res: Response) => {
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const actor = users.find(u => u.id === currentUserId) || users[0];
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
 
   if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Permission denied. Only Super Admin or Admin can update automation rules.' });
@@ -5838,9 +6268,10 @@ apiRouter.put('/automation-rules/:id', (req: Request, res: Response) => {
 });
 
 apiRouter.delete('/automation-rules/:id', (req: Request, res: Response) => {
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const actor = users.find(u => u.id === currentUserId) || users[0];
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
 
   if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Permission denied. Only Super Admin or Admin can delete automation rules.' });
@@ -5868,6 +6299,14 @@ apiRouter.delete('/automation-rules/:id', (req: Request, res: Response) => {
 });
 
 apiRouter.patch('/automation-rules/:id/toggle', (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin' && actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Permission denied. Only Super Admin or Admin can toggle automation rules.' });
+  }
+
   const { id } = req.params;
   const rules = db.get('automationRules');
   const idx = rules.findIndex(r => r.id === id);
@@ -5875,6 +6314,7 @@ apiRouter.patch('/automation-rules/:id/toggle', (req: Request, res: Response) =>
 
   rules[idx].enabled = !rules[idx].enabled;
   db.set('automationRules', rules);
+  logAudit(actor, 'automation.toggled', 'automation', id, `Toggled automation rule "${rules[idx].name}" -> ${rules[idx].enabled ? 'ENABLED' : 'DISABLED'}`);
   res.json(rules[idx]);
 });
 
@@ -5883,21 +6323,28 @@ apiRouter.patch('/automation-rules/:id/toggle', (req: Request, res: Response) =>
 // -------------------------------------------------------------
 apiRouter.get('/email-channels', (req: Request, res: Response) => {
   const actor = getOptionalActor(req);
-  if (actor && actor.role !== 'superadmin' && actor.role !== 'admin') {
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Access denied: Email Gateways & Mailbox Connector are only visible to administrators.' });
   }
   res.json(db.get('emailChannels'));
 });
 
 apiRouter.post('/email/simulate-inbound', async (req: Request, res: Response) => {
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (actor.role !== 'superadmin' && actor.role !== 'admin') {
+    return res.status(403).json({ error: 'Access denied: Only Administrators can run the inbound email simulator.' });
+  }
+
   const { from, subject, body, cc, managerEmail, attachments } = req.body;
   if (!from || !subject || !body) {
     return res.status(400).json({ error: 'from, subject, and body are required' });
   }
-
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const actor = users.find((u) => u.id === currentUserId) || users[0];
 
   const gwConfig = db.get('defaultGatewayConfig');
   const orgs = db.get('organizations') || [];
@@ -5952,8 +6399,17 @@ apiRouter.post('/email/simulate-inbound', async (req: Request, res: Response) =>
 // -------------------------------------------------------------
 apiRouter.get('/reports/metrics', (req: Request, res: Response) => {
   const actor = getOptionalActor(req);
-  if (actor && actor.role !== 'superadmin' && actor.role !== 'admin' && actor.role !== 'technician') {
-    return res.status(403).json({ error: 'Access denied: ITSM Service Performance & SLA Analytics is only visible to super admin, admin, and technician.' });
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  const hasReportsAccess =
+    actor.role === 'superadmin' ||
+    actor.role === 'admin' ||
+    actor.role === 'technician' ||
+    actor.privileges?.canViewReports === true ||
+    (Array.isArray(actor.privileges?.allowedViews) && actor.privileges.allowedViews.includes('reports'));
+  if (!hasReportsAccess) {
+    return res.status(403).json({ error: 'Access denied: ITSM Service Performance & SLA Analytics is only visible to authorized IT staff.' });
   }
 
   const tickets = db.get('tickets');
@@ -6023,6 +6479,12 @@ apiRouter.get('/reports/metrics', (req: Request, res: Response) => {
 // -------------------------------------------------------------
 apiRouter.get('/superadmin/stats', (req: Request, res: Response) => {
   const currentUser = getOptionalActor(req);
+  if (!currentUser) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (currentUser.role !== 'superadmin') {
+    return res.status(403).json({ error: 'Access denied: Superadmin Platform diagnostics are restricted to Super Administrators.' });
+  }
   const users = db.get('users');
   const orgs = db.get('organizations');
   const tickets = db.get('tickets');
@@ -6280,12 +6742,12 @@ apiRouter.post('/superadmin/live-users/:userId/force-logout', (req: Request, res
 });
 
 apiRouter.get('/audit-logs', (req: Request, res: Response) => {
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const currentUser = currentUserId ? users.find((u) => u.id === currentUserId) : null;
-
-  if (!currentUser || currentUser.role === 'requester') {
-    return res.json([]);
+  const currentUser = getOptionalActor(req);
+  if (!currentUser) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+  if (!['superadmin', 'admin', 'auditor'].includes(currentUser.role)) {
+    return res.status(403).json({ error: 'Access denied: Security Audit Logs are restricted to Administrators and Auditors.' });
   }
   res.json(db.get('auditLogs'));
 });
@@ -6305,9 +6767,7 @@ apiRouter.post('/surveys', (req: Request, res: Response) => {
   const surveys = db.get('surveys');
   const existingIndex = surveys.findIndex(s => s.ticketId === ticketId);
 
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const actor = users.find(u => u.id === currentUserId) || users[0];
+  const actor = getOptionalActor(req);
 
   let survey: SatisfactionSurvey;
   const nowIso = new Date().toISOString();
@@ -6355,9 +6815,10 @@ apiRouter.post('/surveys', (req: Request, res: Response) => {
 
 apiRouter.delete('/surveys/:id', (req: Request, res: Response) => {
   const { id } = req.params;
-  const currentUserId = db.get('currentUserId');
-  const users = db.get('users');
-  const actor = users.find(u => u.id === currentUserId) || users[0];
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
 
   if (actor.role !== 'superadmin' && actor.role !== 'admin') {
     return res.status(403).json({ error: 'Permission denied: Only Super Administrator or Admin can moderate and delete ratings.' });
@@ -7009,12 +7470,12 @@ apiRouter.get('/announcements', (req: Request, res: Response) => {
 });
 
 apiRouter.post('/announcements', (req: Request, res: Response) => {
-  const users = db.get('users') || [];
-  const actor =
-    getOptionalActor(req) ||
-    (db.get('currentUserId') ? users.find((u: User) => u.id === db.get('currentUserId')) : null);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
 
-  if (!actor || !ANNOUNCEMENT_MANAGER_ROLES.includes(actor.role)) {
+  if (!ANNOUNCEMENT_MANAGER_ROLES.includes(actor.role)) {
     return res.status(403).json({
       error: 'Forbidden: Only Technicians and Administrators can create portal announcements.',
     });
@@ -7058,12 +7519,12 @@ apiRouter.post('/announcements', (req: Request, res: Response) => {
 });
 
 apiRouter.patch('/announcements/:id', (req: Request, res: Response) => {
-  const users = db.get('users') || [];
-  const actor =
-    getOptionalActor(req) ||
-    (db.get('currentUserId') ? users.find((u: User) => u.id === db.get('currentUserId')) : null);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
 
-  if (!actor || !ANNOUNCEMENT_MANAGER_ROLES.includes(actor.role)) {
+  if (!ANNOUNCEMENT_MANAGER_ROLES.includes(actor.role)) {
     return res.status(403).json({
       error: 'Forbidden: Only Technicians and Administrators can update portal announcements.',
     });
@@ -7107,12 +7568,12 @@ apiRouter.patch('/announcements/:id', (req: Request, res: Response) => {
 });
 
 apiRouter.delete('/announcements/:id', (req: Request, res: Response) => {
-  const users = db.get('users') || [];
-  const actor =
-    getOptionalActor(req) ||
-    (db.get('currentUserId') ? users.find((u: User) => u.id === db.get('currentUserId')) : null);
+  const actor = getOptionalActor(req);
+  if (!actor) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
 
-  if (!actor || !ANNOUNCEMENT_MANAGER_ROLES.includes(actor.role)) {
+  if (!ANNOUNCEMENT_MANAGER_ROLES.includes(actor.role)) {
     return res.status(403).json({
       error: 'Forbidden: Only Technicians and Administrators can delete portal announcements.',
     });

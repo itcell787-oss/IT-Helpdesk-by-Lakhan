@@ -347,6 +347,25 @@ export default function App() {
         setIsMandatoryPasswordResetOpen(true);
       }
 
+      const role = session.user?.role;
+      const isAdminRole = role === 'superadmin' || role === 'admin';
+      const isSuperadminRole = role === 'superadmin';
+      const canFetchAutomationRules = Boolean(
+        role && ['superadmin', 'admin', 'technician', 'auditor'].includes(role)
+      );
+      const canFetchReports = Boolean(
+        session.user &&
+          (role === 'superadmin' ||
+            session.user.privileges?.canViewReports === true ||
+            (Array.isArray(session.user.privileges?.allowedViews) &&
+              session.user.privileges.allowedViews.includes('reports')) ||
+            (session.user.privileges?.canViewReports !== false &&
+              (role === 'admin' || role === 'technician')))
+      );
+      const canFetchAuditLogs = Boolean(
+        role && ['superadmin', 'admin', 'auditor'].includes(role)
+      );
+
       const [
         ticketsData,
         assetsData,
@@ -373,14 +392,14 @@ export default function App() {
         api.getApprovals().catch(() => []),
         api.getCustomFields().catch(() => []),
         api.getSlaPolicies().catch(() => []),
-        api.getAutomationRules().catch(() => []),
-        api.getEmailChannels().catch(() => []),
-        api.getReportsMetrics().catch(() => null),
-        api.getAuditLogs().catch(() => []),
+        canFetchAutomationRules ? api.getAutomationRules().catch(() => []) : Promise.resolve([]),
+        isAdminRole ? api.getEmailChannels().catch(() => []) : Promise.resolve([]),
+        canFetchReports ? api.getReportsMetrics().catch(() => null) : Promise.resolve(null),
+        canFetchAuditLogs ? api.getAuditLogs().catch(() => []) : Promise.resolve([]),
         api.getOrganizations().catch(() => []),
-        api.getSuperadminStats().catch(() => null),
-        api.getAdminMailboxes().catch(() => []),
-        api.getDefaultGatewayConfig().catch(() => null),
+        isSuperadminRole ? api.getSuperadminStats().catch(() => null) : Promise.resolve(null),
+        isAdminRole ? api.getAdminMailboxes().catch(() => []) : Promise.resolve([]),
+        isAdminRole ? api.getDefaultGatewayConfig().catch(() => null) : Promise.resolve(null),
         api.getSystemSettings().catch(() => null),
         api.getAnnouncements().catch(() => []),
       ]);
@@ -407,9 +426,7 @@ export default function App() {
       setSuperadminStats(saStatsData);
       setAdminMailboxes(adminMailboxesData || []);
       setAnnouncements(Array.isArray(announcementsData) ? announcementsData : []);
-      if (defaultGatewayData) {
-        setDefaultGateway(defaultGatewayData);
-      }
+      setDefaultGateway(defaultGatewayData || null);
       if (settingsData) {
         setSystemSettings(settingsData);
       }
@@ -594,16 +611,26 @@ export default function App() {
     }
   };
 
+  const [settingsInitialTab, setSettingsInitialTab] = useState<string>('profile');
+
   // Role Guard: End-users, Inventory Manager, Manager, and Reports/Gateway permissions
   useEffect(() => {
     // CRITICAL: Do NOT execute role redirection before auth has finished loading
     if (!initialAuthLoaded || loading) return;
 
     if (!currentUser || currentUser.role === 'requester') {
+      const isRequesterProfileSettings = Boolean(
+        currentUser &&
+          currentUser.role === 'requester' &&
+          activeView === 'settings' &&
+          settingsInitialTab === 'profile'
+      );
+      if (isRequesterProfileSettings) return;
+
       if (activeView === 'dashboard') {
         setActiveView('portal');
         setPortalInitialTab('home');
-      } else if (activeView === 'tickets') {
+      } else if (['tickets', 'tickets-my', 'tickets-unassigned', 'tickets-critical'].includes(activeView)) {
         setActiveView('portal');
         setPortalInitialTab('my-tickets');
       } else if (activeView === 'assets') {
@@ -613,6 +640,15 @@ export default function App() {
         setActiveView('portal');
         setPortalInitialTab('home');
       }
+      return;
+    }
+
+    // Superadmin-only views: strictly block non-superadmin staff (admin, technician, manager, auditor, inventory_manager)
+    if (
+      ['superadmin', 'superadmin-attendance', 'superadmin-live-users'].includes(activeView) &&
+      currentUser.role !== 'superadmin'
+    ) {
+      setActiveView(currentUser.role === 'inventory_manager' ? 'assets' : 'dashboard');
       return;
     }
 
@@ -684,7 +720,7 @@ export default function App() {
       }
       return;
     }
-  }, [currentUser, activeView, initialAuthLoaded, loading]);
+  }, [currentUser, activeView, settingsInitialTab, initialAuthLoaded, loading]);
 
   const [previousTicketView, setPreviousTicketView] = useState<string>('tickets');
   const [ticketListPage, setTicketListPage] = useState<number>(() => {
@@ -737,8 +773,6 @@ export default function App() {
       throw err;
     }
   };
-
-  const [settingsInitialTab, setSettingsInitialTab] = useState<string>('profile');
 
   const handleDeleteTicket = async (ticketId: string) => {
     try {
@@ -1461,17 +1495,32 @@ export default function App() {
             setActiveView('portal');
             setSelectedTicketId(null);
           } else if (view === 'settings-profile') {
+            if (!currentUser) {
+              setPortalInitialTab('home');
+              setActiveView('portal');
+              return;
+            }
             setSettingsInitialTab('profile');
             setActiveView('settings');
             setSelectedTicketId(null);
+          } else if (view === 'settings-mailbox') {
+            if (currentUser?.role !== 'superadmin' && currentUser?.role !== 'admin') {
+              return;
+            }
+            setSettingsInitialTab('admin-mailboxes');
+            setActiveView('settings');
+            setSelectedTicketId(null);
           } else if (view === 'settings-users') {
+            if (currentUser?.role !== 'superadmin' && currentUser?.role !== 'admin') {
+              return;
+            }
             setSettingsInitialTab('users');
             setActiveView('settings');
             setSelectedTicketId(null);
           } else {
             // Guard for requesters: prevent access to staff Console, Tickets, Assets & Inventory
             if (currentUser?.role === 'requester') {
-              if (view === 'tickets') {
+              if (['tickets', 'tickets-my', 'tickets-unassigned', 'tickets-critical'].includes(view)) {
                 setPortalInitialTab('my-tickets');
                 setActiveView('portal');
                 setSelectedTicketId(null);
@@ -1483,9 +1532,17 @@ export default function App() {
                 setSelectedTicketId(null);
                 return;
               }
-              if (['dashboard', 'settings', 'superadmin', 'superadmin-attendance', 'superadmin-live-users', 'approvals', 'reports', 'email-channels'].includes(view)) {
+              if (['dashboard', 'settings', 'superadmin', 'superadmin-attendance', 'superadmin-live-users', 'approvals', 'reports', 'email-channels', 'seating-plans'].includes(view)) {
                 setPortalInitialTab('home');
                 setActiveView('portal');
+                setSelectedTicketId(null);
+                return;
+              }
+            }
+            // Guard for team managers: prevent access to reports, email gateway, superadmin, and disabled ticket views
+            if (currentUser?.role === 'manager') {
+              if (['reports', 'email-channels', 'superadmin', 'superadmin-attendance', 'superadmin-live-users'].includes(view)) {
+                setActiveView('dashboard');
                 setSelectedTicketId(null);
                 return;
               }
@@ -1609,7 +1666,16 @@ export default function App() {
               />
             )}
 
-            {currentUser && activeView === 'tickets' && (
+            {currentUser &&
+              currentUser.role !== 'requester' &&
+              currentUser.role !== 'inventory_manager' &&
+              (currentUser.role !== 'manager' ||
+                currentUser.privileges?.canViewTickets === true ||
+                (currentUser.privileges?.canViewTickets !== false &&
+                  (!Array.isArray(currentUser.privileges?.allowedViews) ||
+                    currentUser.privileges.allowedViews.includes('tickets')) &&
+                  currentUser.privileges?.canManageTickets !== false)) &&
+              activeView === 'tickets' && (
               <TicketListView
                 tickets={tickets}
                 users={availableUsers}
@@ -1649,7 +1715,16 @@ export default function App() {
               />
             )}
 
-            {currentUser && activeView === 'tickets-my' && (
+            {currentUser &&
+              currentUser.role !== 'requester' &&
+              currentUser.role !== 'inventory_manager' &&
+              (currentUser.role !== 'manager' ||
+                currentUser.privileges?.canViewTickets === true ||
+                (currentUser.privileges?.canViewTickets !== false &&
+                  (!Array.isArray(currentUser.privileges?.allowedViews) ||
+                    currentUser.privileges.allowedViews.includes('tickets')) &&
+                  currentUser.privileges?.canManageTickets !== false)) &&
+              activeView === 'tickets-my' && (
               <TicketListView
                 tickets={tickets}
                 users={availableUsers}
@@ -1689,7 +1764,16 @@ export default function App() {
               />
             )}
 
-            {currentUser && activeView === 'tickets-unassigned' && (
+            {currentUser &&
+              currentUser.role !== 'requester' &&
+              currentUser.role !== 'inventory_manager' &&
+              (currentUser.role !== 'manager' ||
+                currentUser.privileges?.canViewTickets === true ||
+                (currentUser.privileges?.canViewTickets !== false &&
+                  (!Array.isArray(currentUser.privileges?.allowedViews) ||
+                    currentUser.privileges.allowedViews.includes('tickets')) &&
+                  currentUser.privileges?.canManageTickets !== false)) &&
+              activeView === 'tickets-unassigned' && (
               <TicketListView
                 tickets={tickets}
                 users={availableUsers}
@@ -1729,7 +1813,16 @@ export default function App() {
               />
             )}
 
-            {currentUser && activeView === 'tickets-critical' && (
+            {currentUser &&
+              currentUser.role !== 'requester' &&
+              currentUser.role !== 'inventory_manager' &&
+              (currentUser.role !== 'manager' ||
+                currentUser.privileges?.canViewTickets === true ||
+                (currentUser.privileges?.canViewTickets !== false &&
+                  (!Array.isArray(currentUser.privileges?.allowedViews) ||
+                    currentUser.privileges.allowedViews.includes('tickets')) &&
+                  currentUser.privileges?.canManageTickets !== false)) &&
+              activeView === 'tickets-critical' && (
               <TicketListView
                 tickets={tickets}
                 users={availableUsers}
@@ -1779,6 +1872,7 @@ export default function App() {
                 users={availableUsers}
                 customFields={customFields}
                 assets={assets}
+                serviceCatalog={serviceCatalog}
                 systemSettings={systemSettings || organization?.systemSettings}
                 currentUser={currentUser}
                 organization={organization}
@@ -1835,7 +1929,7 @@ export default function App() {
               />
             )}
 
-            {currentUser && activeView === 'assets' && (
+            {currentUser && currentUser.role !== 'requester' && activeView === 'assets' && (
               <AssetListView
                 assets={assets}
                 users={availableUsers}
@@ -1850,23 +1944,27 @@ export default function App() {
                 currentUserRole={currentUser.role}
                 defaultCurrency={defaultCurrency}
                 allowRequesterAssetSelfService={systemSettings?.allowRequesterAssetSelfService ?? organization?.systemSettings?.allowRequesterAssetSelfService ?? true}
-                onToggleRequesterAssetSelfService={async () => {
-                  const currentVal = systemSettings?.allowRequesterAssetSelfService ?? organization?.systemSettings?.allowRequesterAssetSelfService ?? true;
-                  const nextVal = !currentVal;
-                  try {
-                    await api.updateSystemSettings({ allowRequesterAssetSelfService: nextVal });
-                    setSystemSettings((prev: any) => ({ ...(prev || {}), allowRequesterAssetSelfService: nextVal }));
-                    if (organization) {
-                      setOrganization((prev: any) => ({
-                        ...prev,
-                        systemSettings: { ...(prev?.systemSettings || {}), allowRequesterAssetSelfService: nextVal },
-                      }));
-                    }
-                    showToast(`Requester Asset Self-Service is now ${nextVal ? 'ENABLED' : 'DISABLED'}`);
-                  } catch (err: any) {
-                    showToast(err.message || 'Failed to update asset self-service toggle');
-                  }
-                }}
+                onToggleRequesterAssetSelfService={
+                  currentUser.role === 'superadmin' || currentUser.role === 'admin'
+                    ? async () => {
+                        const currentVal = systemSettings?.allowRequesterAssetSelfService ?? organization?.systemSettings?.allowRequesterAssetSelfService ?? true;
+                        const nextVal = !currentVal;
+                        try {
+                          await api.updateSystemSettings({ allowRequesterAssetSelfService: nextVal });
+                          setSystemSettings((prev: any) => ({ ...(prev || {}), allowRequesterAssetSelfService: nextVal }));
+                          if (organization) {
+                            setOrganization((prev: any) => ({
+                              ...prev,
+                              systemSettings: { ...(prev?.systemSettings || {}), allowRequesterAssetSelfService: nextVal },
+                            }));
+                          }
+                          showToast(`Requester Asset Self-Service is now ${nextVal ? 'ENABLED' : 'DISABLED'}`);
+                        } catch (err: any) {
+                          showToast(err.message || 'Failed to update asset self-service toggle');
+                        }
+                      }
+                    : undefined
+                }
               />
             )}
 
@@ -1950,7 +2048,10 @@ export default function App() {
               />
             )}
 
-            {currentUser && activeView === 'approvals' && (
+            {currentUser &&
+              currentUser.role !== 'requester' &&
+              currentUser.role !== 'inventory_manager' &&
+              activeView === 'approvals' && (
               <ApprovalsView
                 approvals={approvals}
                 currentUser={currentUser}
@@ -1961,11 +2062,21 @@ export default function App() {
               />
             )}
 
-            {currentUser && activeView === 'reports' && metrics && (
+            {currentUser &&
+              (currentUser.role === 'superadmin' ||
+                currentUser.privileges?.canViewReports === true ||
+                (Array.isArray(currentUser.privileges?.allowedViews) &&
+                  currentUser.privileges.allowedViews.includes('reports')) ||
+                (currentUser.privileges?.canViewReports !== false &&
+                  ['admin', 'technician'].includes(currentUser.role))) &&
+              activeView === 'reports' &&
+              metrics && (
               <ReportsView metrics={metrics} tickets={tickets} users={availableUsers} organization={organization} />
             )}
 
-            {currentUser && activeView === 'email-channels' && (
+            {currentUser &&
+              (currentUser.role === 'superadmin' || currentUser.role === 'admin') &&
+              activeView === 'email-channels' && (
               <EmailChannelsView
                 channels={emailChannels}
                 adminMailboxes={adminMailboxes}

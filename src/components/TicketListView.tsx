@@ -1275,8 +1275,8 @@ export const TicketListView: React.FC<TicketListViewProps> = ({
         </div>
       </div>
 
-      {/* Bulk Action floating bar if any ticket selected */}
-      {selectedTicketIds.length > 0 && (
+      {/* Bulk Action floating bar if any ticket selected (IT Agents & Admins only) */}
+      {['superadmin', 'admin', 'technician'].includes(currentUserRole || '') && selectedTicketIds.length > 0 && (
         <div className="glass-panel p-3 rounded-xl border border-cyan-500/40 bg-cyan-50 dark:bg-cyan-950/40 flex flex-wrap items-center justify-between gap-3 animate-in fade-in duration-150">
           <div className="text-xs text-cyan-800 dark:text-cyan-200 font-medium flex items-center gap-2">
             <span className="w-2 h-2 rounded-full bg-cyan-500 animate-pulse" />
@@ -1356,15 +1356,17 @@ export const TicketListView: React.FC<TicketListViewProps> = ({
               <tr>
                 <th className="p-3 w-12">
                   <div className="flex items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={
-                        filteredTickets.length > 0 && selectedTicketIds.length === filteredTickets.length
-                      }
-                      onChange={handleSelectAll}
-                      className="rounded border-slate-400 dark:border-slate-700 bg-white dark:bg-slate-900 text-cyan-600 focus:ring-0 cursor-pointer"
-                      title="Select all tickets"
-                    />
+                    {['superadmin', 'admin', 'technician'].includes(currentUserRole || '') && (
+                      <input
+                        type="checkbox"
+                        checked={
+                          filteredTickets.length > 0 && selectedTicketIds.length === filteredTickets.length
+                        }
+                        onChange={handleSelectAll}
+                        className="rounded border-slate-400 dark:border-slate-700 bg-white dark:bg-slate-900 text-cyan-600 focus:ring-0 cursor-pointer"
+                        title="Select all tickets"
+                      />
+                    )}
                     <button
                       type="button"
                       onClick={() => setShowColumnChooser(!showColumnChooser)}
@@ -1443,12 +1445,14 @@ export const TicketListView: React.FC<TicketListViewProps> = ({
                       }`}
                     >
                       <td className="p-3 w-8" onClick={(e) => e.stopPropagation()}>
-                        <input
-                          type="checkbox"
-                          checked={isSelected}
-                          onChange={() => handleToggleSelectOne(t.id)}
-                          className="rounded border-slate-400 dark:border-slate-700 bg-white dark:bg-slate-900 text-cyan-600 focus:ring-0 cursor-pointer"
-                        />
+                        {['superadmin', 'admin', 'technician'].includes(currentUserRole || '') && (
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => handleToggleSelectOne(t.id)}
+                            className="rounded border-slate-400 dark:border-slate-700 bg-white dark:bg-slate-900 text-cyan-600 focus:ring-0 cursor-pointer"
+                          />
+                        )}
                       </td>
 
                       {selectedColumns.includes('ticketId') && (

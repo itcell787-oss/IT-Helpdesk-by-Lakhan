@@ -272,6 +272,9 @@ export interface Ticket {
   actualMinutesSpent: number;
   
   customFields: Record<string, any>;
+  catalogItemId?: string;
+  assignedDeviceModel?: string; // Assigned exclusively by IT Technicians / Admins
+  preferredDeviceModels?: string[]; // Curated models from Service Catalog offering for technician selection
   
   slaStatus: SlaStatus;
   slaFirstResponseDeadline: string;
@@ -502,12 +505,14 @@ export interface ServiceCatalogItem {
   approverRole?: 'manager' | 'it_lead' | 'finance';
   defaultTeamId?: string;
   defaultPriority: TicketPriority;
+  preferredDeviceModels?: string[]; // Technician-only device models edited in Service Catalog offering
   fields?: Array<{
     id: string;
     label: string;
     type: 'text' | 'select' | 'textarea' | 'checkbox';
     required: boolean;
     options?: string[];
+    technicianOnly?: boolean;
   }>;
 }
 

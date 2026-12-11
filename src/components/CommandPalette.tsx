@@ -37,7 +37,20 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenEmailSimulator,
 }) => {
   const [query, setQuery] = useState('');
-  const isRequester = currentUser?.role === 'requester';
+  const isRequester = !currentUser || currentUser.role === 'requester';
+  const isAdminOrSuperadmin = Boolean(
+    currentUser && (currentUser.role === 'superadmin' || currentUser.role === 'admin')
+  );
+  const canSearchTickets = Boolean(
+    currentUser &&
+      currentUser.role !== 'inventory_manager' &&
+      (currentUser.role !== 'manager' ||
+        currentUser.privileges?.canViewTickets === true ||
+        (currentUser.privileges?.canViewTickets !== false &&
+          (!Array.isArray(currentUser.privileges?.allowedViews) ||
+            currentUser.privileges.allowedViews.includes('tickets')) &&
+          currentUser.privileges?.canManageTickets !== false))
+  );
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -57,7 +70,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   const q = query.toLowerCase().trim();
 
-  const matchingTickets = q
+  const matchingTickets = q && canSearchTickets
     ? tickets.filter(
         (t) =>
           t.id.toLowerCase().includes(q) ||
@@ -155,7 +168,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                       <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400 font-bold">My Assets</span>
                     </button>
                   </>
-                ) : (
+                ) : isAdminOrSuperadmin ? (
                   <button
                     onClick={() => {
                       onOpenEmailSimulator();
@@ -168,7 +181,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                     </span>
                     <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400 font-bold">Tool</span>
                   </button>
-                )}
+                ) : null}
 
                 <button
                   onClick={() => {

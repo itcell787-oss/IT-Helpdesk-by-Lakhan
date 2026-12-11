@@ -55,8 +55,74 @@ export const ServiceCatalogView: React.FC<ServiceCatalogViewProps> = ({
   const [requiresApproval, setRequiresApproval] = useState(false);
   const [approverRole, setApproverRole] = useState<'manager' | 'it_lead' | 'finance'>('manager');
   const [defaultPriority, setDefaultPriority] = useState<any>('normal');
+  const [preferredDeviceModels, setPreferredDeviceModels] = useState<string[]>([]);
+  const [newModelInput, setNewModelInput] = useState('');
+  const [editingModelIdx, setEditingModelIdx] = useState<number | null>(null);
+  const [editingModelVal, setEditingModelVal] = useState('');
 
   const isSuperAdmin = currentUser?.role === 'superadmin' || currentUser?.role === 'admin';
+
+  const isDeviceModelField = (field: { id?: string; label?: string; technicianOnly?: boolean }) => {
+    if (field.technicianOnly) return true;
+    const text = `${field.id || ''} ${field.label || ''}`.toLowerCase();
+    return /device\s*model|preferred\s*(device\s*)?model|laptop\s*model|hardware\s*model|workstation\s*model|model\s*selection/.test(
+      text
+    );
+  };
+
+  const extractLegacyModels = (item: ServiceCatalogItem): string[] => {
+    const existing = Array.isArray(item.preferredDeviceModels) ? item.preferredDeviceModels : [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    const pushModel = (m: string) => {
+      const trimmed = String(m || '').trim();
+      if (!trimmed) return;
+      const key = trimmed.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(trimmed);
+      }
+    };
+    existing.forEach(pushModel);
+    (item.fields || []).forEach((f) => {
+      if (isDeviceModelField(f) && Array.isArray(f.options)) {
+        f.options.forEach(pushModel);
+      }
+    });
+    return out;
+  };
+
+  const handleAddDeviceModel = (modelToAdd?: string) => {
+    const candidate = (modelToAdd ?? newModelInput).trim();
+    if (!candidate) return;
+    setPreferredDeviceModels((prev) => {
+      if (prev.some((m) => m.toLowerCase() === candidate.toLowerCase())) return prev;
+      return [...prev, candidate];
+    });
+    if (modelToAdd === undefined) {
+      setNewModelInput('');
+    }
+  };
+
+  const handleRemoveDeviceModel = (idx: number) => {
+    setPreferredDeviceModels((prev) => prev.filter((_, i) => i !== idx));
+    if (editingModelIdx === idx) {
+      setEditingModelIdx(null);
+      setEditingModelVal('');
+    }
+  };
+
+  const handleSaveEditedDeviceModel = (idx: number) => {
+    const trimmed = editingModelVal.trim();
+    if (!trimmed) return;
+    setPreferredDeviceModels((prev) => {
+      const duplicate = prev.some((m, i) => i !== idx && m.toLowerCase() === trimmed.toLowerCase());
+      if (duplicate) return prev;
+      return prev.map((m, i) => (i === idx ? trimmed : m));
+    });
+    setEditingModelIdx(null);
+    setEditingModelVal('');
+  };
 
   const getIcon = (iconName: string) => {
     switch (iconName) {
@@ -99,6 +165,10 @@ export const ServiceCatalogView: React.FC<ServiceCatalogViewProps> = ({
     setRequiresApproval(false);
     setApproverRole('manager');
     setDefaultPriority('normal');
+    setPreferredDeviceModels([]);
+    setNewModelInput('');
+    setEditingModelIdx(null);
+    setEditingModelVal('');
     setShowCreateModal(true);
   };
 
@@ -113,12 +183,20 @@ export const ServiceCatalogView: React.FC<ServiceCatalogViewProps> = ({
     setRequiresApproval(item.requiresApproval);
     setApproverRole(item.approverRole || 'manager');
     setDefaultPriority(item.defaultPriority);
+    setPreferredDeviceModels(extractLegacyModels(item));
+    setNewModelInput('');
+    setEditingModelIdx(null);
+    setEditingModelVal('');
     setShowEditModal(true);
   };
 
   const handleSaveCreate = (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim() || !onCreateCatalogItem) return;
+
+    const finalModels = newModelInput.trim()
+      ? Array.from(new Set([...preferredDeviceModels, newModelInput.trim()]))
+      : preferredDeviceModels;
 
     onCreateCatalogItem({
       title,
@@ -129,6 +207,7 @@ export const ServiceCatalogView: React.FC<ServiceCatalogViewProps> = ({
       requiresApproval,
       approverRole,
       defaultPriority,
+      preferredDeviceModels: finalModels,
       fields: [
         { id: 'justification', label: 'Business Justification', type: 'textarea', required: true },
         { id: 'department', label: 'Billing Department / Cost Center', type: 'text', required: false },
@@ -142,6 +221,10 @@ export const ServiceCatalogView: React.FC<ServiceCatalogViewProps> = ({
     e.preventDefault();
     if (!editId || !title.trim() || !onUpdateCatalogItem) return;
 
+    const finalModels = newModelInput.trim()
+      ? Array.from(new Set([...preferredDeviceModels, newModelInput.trim()]))
+      : preferredDeviceModels;
+
     onUpdateCatalogItem(editId, {
       title,
       description,
@@ -151,6 +234,7 @@ export const ServiceCatalogView: React.FC<ServiceCatalogViewProps> = ({
       requiresApproval,
       approverRole,
       defaultPriority,
+      preferredDeviceModels: finalModels,
     });
 
     setShowEditModal(false);
@@ -273,6 +357,12 @@ export const ServiceCatalogView: React.FC<ServiceCatalogViewProps> = ({
               <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed line-clamp-3 font-normal">
                 {item.description}
               </p>
+              {isSuperAdmin && extractLegacyModels(item).length > 0 && (
+                <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-cyan-50 dark:bg-cyan-950/40 border border-cyan-200 dark:border-cyan-800/40 text-[10px] font-semibold text-cyan-800 dark:text-cyan-300">
+                  <Laptop className="w-3 h-3 shrink-0" />
+                  <span>{extractLegacyModels(item).length} Tech-Assigned Model{extractLegacyModels(item).length === 1 ? '' : 's'}</span>
+                </div>
+              )}
             </div>
 
             <div className="pt-3 border-t border-slate-200 dark:border-white/5 flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400 font-medium">
@@ -325,7 +415,22 @@ export const ServiceCatalogView: React.FC<ServiceCatalogViewProps> = ({
               </div>
             ) : (
               <form onSubmit={handleFormSubmit} className="space-y-3">
-                {selectedItem.fields?.map((f) => (
+                {(extractLegacyModels(selectedItem).length > 0 ||
+                  selectedItem.category === 'Hardware & Workstations') && (
+                  <div className="p-3 rounded-xl bg-cyan-50 dark:bg-cyan-950/30 border border-cyan-200 dark:border-cyan-800/40 text-xs text-cyan-900 dark:text-cyan-200 flex items-start gap-2.5">
+                    <Laptop className="w-4 h-4 text-cyan-600 dark:text-cyan-400 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <div className="font-bold">Device Model Assigned by IT Technicians</div>
+                      <p className="text-[11px] text-cyan-800/90 dark:text-cyan-300/90 leading-snug">
+                        Hardware specifications and device models are managed by IT Support. An IT Technician will select and assign the appropriate device model from the approved catalog list after reviewing your request.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
+                {(selectedItem.fields || [])
+                  .filter((f) => !isDeviceModelField(f))
+                  .map((f) => (
                   <div key={f.id}>
                     <label className="block text-xs font-bold text-slate-800 dark:text-slate-200 mb-1">
                       {f.label} {f.required && '*'}
@@ -514,6 +619,124 @@ export const ServiceCatalogView: React.FC<ServiceCatalogViewProps> = ({
                 </div>
               </div>
 
+              {/* Preferred Device Model List Editor (Technician Assignment Only) */}
+              <div className="p-3.5 rounded-xl neu-card border border-cyan-500/20 space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <label className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <Laptop className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+                      Preferred Device Model List
+                    </label>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                      Hidden from end-users. IT Technicians pick from this list when assigning hardware on the ticket.
+                    </p>
+                  </div>
+                  <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-cyan-100 text-cyan-800 dark:bg-cyan-950/70 dark:text-cyan-300 border border-cyan-300 dark:border-cyan-800 shrink-0">
+                    Technician Only
+                  </span>
+                </div>
+
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newModelInput}
+                    onChange={(e) => setNewModelInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddDeviceModel();
+                      }
+                    }}
+                    placeholder='e.g. MacBook Pro 14" M3 Pro, Dell Latitude 5540, ThinkPad X1 Carbon'
+                    className="neu-input flex-1 px-3 py-1.5 text-xs rounded-lg focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleAddDeviceModel()}
+                    className="neu-btn px-3 py-1.5 text-xs font-bold text-cyan-700 dark:text-cyan-300 rounded-lg cursor-pointer flex items-center gap-1 shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Add Model
+                  </button>
+                </div>
+
+                {preferredDeviceModels.length > 0 ? (
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto custom-scrollbar pr-1">
+                    {preferredDeviceModels.map((model, idx) => (
+                      <div
+                        key={`${model}-${idx}`}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-100/90 dark:bg-slate-900/70 border border-slate-200 dark:border-white/10"
+                      >
+                        {editingModelIdx === idx ? (
+                          <div className="flex-1 flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={editingModelVal}
+                              onChange={(e) => setEditingModelVal(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  handleSaveEditedDeviceModel(idx);
+                                }
+                              }}
+                              className="neu-input flex-1 px-2 py-1 text-xs rounded focus:outline-none"
+                              autoFocus
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleSaveEditedDeviceModel(idx)}
+                              className="px-2 py-1 text-[11px] font-bold rounded bg-cyan-600 text-white cursor-pointer"
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingModelIdx(null);
+                                setEditingModelVal('');
+                              }}
+                              className="px-2 py-1 text-[11px] rounded text-slate-600 dark:text-slate-400 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+                              {idx + 1}. {model}
+                            </span>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingModelIdx(idx);
+                                  setEditingModelVal(model);
+                                }}
+                                className="p-1 rounded text-slate-500 hover:text-cyan-600 dark:hover:text-cyan-400 cursor-pointer"
+                                title="Edit model name"
+                              >
+                                <Edit2 className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveDeviceModel(idx)}
+                                className="p-1 rounded text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                                title="Remove model"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 italic">
+                    No preferred device models configured yet. Add models above if technicians should assign a specific hardware model.
+                  </div>
+                )}
+              </div>
+
               <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200 dark:border-white/10">
                 <button
                   type="button"
@@ -659,6 +882,124 @@ export const ServiceCatalogView: React.FC<ServiceCatalogViewProps> = ({
                     <option value="urgent">Urgent (P1)</option>
                   </select>
                 </div>
+              </div>
+
+              {/* Preferred Device Model List Editor (Technician Assignment Only) */}
+              <div className="p-3.5 rounded-xl neu-card border border-cyan-500/20 space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <label className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <Laptop className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+                      Preferred Device Model List
+                    </label>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                      End-users cannot choose a device model. IT Technicians select and assign the model from this list on the ticket.
+                    </p>
+                  </div>
+                  <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-cyan-100 text-cyan-800 dark:bg-cyan-950/70 dark:text-cyan-300 border border-cyan-300 dark:border-cyan-800 shrink-0">
+                    Technician Only
+                  </span>
+                </div>
+
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newModelInput}
+                    onChange={(e) => setNewModelInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddDeviceModel();
+                      }
+                    }}
+                    placeholder='Add preferred device model (e.g. MacBook Pro 14" M3 Pro)...'
+                    className="neu-input flex-1 px-3 py-1.5 text-xs rounded-lg focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleAddDeviceModel()}
+                    className="neu-btn px-3 py-1.5 text-xs font-bold text-cyan-700 dark:text-cyan-300 rounded-lg cursor-pointer flex items-center gap-1 shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> Add Model
+                  </button>
+                </div>
+
+                {preferredDeviceModels.length > 0 ? (
+                  <div className="space-y-1.5 max-h-44 overflow-y-auto custom-scrollbar pr-1">
+                    {preferredDeviceModels.map((model, idx) => (
+                      <div
+                        key={`${model}-${idx}`}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-100/90 dark:bg-slate-900/70 border border-slate-200 dark:border-white/10"
+                      >
+                        {editingModelIdx === idx ? (
+                          <div className="flex-1 flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={editingModelVal}
+                              onChange={(e) => setEditingModelVal(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  handleSaveEditedDeviceModel(idx);
+                                }
+                              }}
+                              className="neu-input flex-1 px-2 py-1 text-xs rounded focus:outline-none"
+                              autoFocus
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleSaveEditedDeviceModel(idx)}
+                              className="px-2 py-1 text-[11px] font-bold rounded bg-cyan-600 text-white cursor-pointer"
+                            >
+                              Save
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingModelIdx(null);
+                                setEditingModelVal('');
+                              }}
+                              className="px-2 py-1 text-[11px] rounded text-slate-600 dark:text-slate-400 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+                              {idx + 1}. {model}
+                            </span>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingModelIdx(idx);
+                                  setEditingModelVal(model);
+                                }}
+                                className="p-1 rounded text-slate-500 hover:text-cyan-600 dark:hover:text-cyan-400 cursor-pointer"
+                                title="Edit model name"
+                              >
+                                <Edit2 className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveDeviceModel(idx)}
+                                className="p-1 rounded text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                                title="Remove model"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 italic">
+                    No preferred device models configured. Add models above for technician assignment.
+                  </div>
+                )}
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200 dark:border-white/10">

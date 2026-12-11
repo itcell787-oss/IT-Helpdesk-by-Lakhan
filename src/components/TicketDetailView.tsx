@@ -47,6 +47,7 @@ import {
   Organization,
   CustomFieldDefinition,
   Asset,
+  ServiceCatalogItem,
   formatUserBadge,
   UNSPECIFIED_ORG_ID,
   UNSPECIFIED_ORG_NAME,
@@ -65,6 +66,7 @@ interface TicketDetailViewProps {
   organizations?: Organization[];
   customFields?: CustomFieldDefinition[];
   assets?: Asset[];
+  serviceCatalog?: ServiceCatalogItem[];
   systemSettings?: any;
   currentUser?: UserType | null;
   onBack: () => void;
@@ -89,6 +91,7 @@ export const TicketDetailView: React.FC<TicketDetailViewProps> = ({
   organizations = [],
   customFields = [],
   assets = [],
+  serviceCatalog = [],
   systemSettings,
   currentUser,
   onBack,
@@ -140,11 +143,54 @@ export const TicketDetailView: React.FC<TicketDetailViewProps> = ({
   // Inline Custom Fields editing state
   const [isEditingCustomFields, setIsEditingCustomFields] = useState(false);
   const [customFieldDraft, setCustomFieldDraft] = useState<Record<string, any>>(ticket.customFields || {});
+  const [customDeviceModelMode, setCustomDeviceModelMode] = useState(false);
+  const [customDeviceModelInput, setCustomDeviceModelInput] = useState('');
 
   React.useEffect(() => {
     setCustomFieldDraft(ticket.customFields || {});
     setIsEditingCustomFields(false);
+    setCustomDeviceModelMode(false);
+    setCustomDeviceModelInput('');
   }, [ticket.id, ticket.customFields]);
+
+  const canManageAgentWorkflow = Boolean(
+    currentUser && ['superadmin', 'admin', 'technician'].includes(currentUser.role)
+  );
+
+  const availablePreferredDeviceModels = React.useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const pushModel = (m: string) => {
+      const trimmed = String(m || '').trim();
+      if (!trimmed) return;
+      const key = trimmed.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(trimmed);
+      }
+    };
+    if (Array.isArray(ticket.preferredDeviceModels)) {
+      ticket.preferredDeviceModels.forEach(pushModel);
+    }
+    const matchedCatalogItem =
+      (ticket.catalogItemId
+        ? serviceCatalog.find((c) => c.id === ticket.catalogItemId)
+        : undefined) ||
+      serviceCatalog.find(
+        (c) => c.title && ticket.subject?.toLowerCase().includes(c.title.toLowerCase())
+      );
+    if (matchedCatalogItem && Array.isArray(matchedCatalogItem.preferredDeviceModels)) {
+      matchedCatalogItem.preferredDeviceModels.forEach(pushModel);
+    }
+    return out;
+  }, [ticket.preferredDeviceModels, ticket.catalogItemId, ticket.subject, serviceCatalog]);
+
+  const showDeviceModelCard = Boolean(
+    ticket.assignedDeviceModel ||
+      availablePreferredDeviceModels.length > 0 ||
+      ticket.channel === 'service_catalog' ||
+      ticket.type === 'service_request'
+  );
 
   const enabledCustomFields = React.useMemo(
     () => customFields.filter((f) => f.enabled !== false),
@@ -907,60 +953,62 @@ export const TicketDetailView: React.FC<TicketDetailViewProps> = ({
             )}
           </div>
 
-          {/* Subtasks / Checklist Panel */}
-          <div className="neu-flat p-5 rounded-2xl border border-slate-200/90 dark:border-white/10 space-y-3">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-200 dark:border-white/10">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900 dark:text-white flex items-center gap-2">
-                <CheckSquare className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
-                Execution Tasklist &amp; Subtasks ({tasks.filter((t) => t.completed).length}/{tasks.length})
-              </h3>
-            </div>
+          {/* Subtasks / Checklist Panel (IT Technicians & Admins Only) */}
+          {canManageAgentWorkflow && (
+            <div className="neu-flat p-5 rounded-2xl border border-slate-200/90 dark:border-white/10 space-y-3">
+              <div className="flex items-center justify-between pb-2 border-b border-slate-200 dark:border-white/10">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-900 dark:text-white flex items-center gap-2">
+                  <CheckSquare className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+                  Execution Tasklist &amp; Subtasks ({tasks.filter((t) => t.completed).length}/{tasks.length})
+                </h3>
+              </div>
 
-            <div className="space-y-2 mt-3">
-              {tasks.map((task) => (
-                <div
-                  key={task.id}
-                  onClick={() => onToggleTask(ticket.id, task.id, !task.completed)}
-                  className="flex items-center gap-3 p-3 rounded-xl neu-card hover:bg-cyan-50/70 dark:hover:bg-white/5 transition-colors cursor-pointer border border-slate-200/80 dark:border-white/5"
-                >
-                  <input
-                    type="checkbox"
-                    checked={task.completed}
-                    onChange={() => {}}
-                    className="rounded border-slate-400 dark:border-slate-700 bg-white dark:bg-slate-950 text-cyan-600 focus:ring-0 cursor-pointer"
-                  />
-                  <span
-                    className={`text-xs flex-1 font-semibold ${
-                      task.completed ? 'line-through text-slate-400 dark:text-slate-500' : 'text-slate-900 dark:text-slate-100'
-                    }`}
+              <div className="space-y-2 mt-3">
+                {tasks.map((task) => (
+                  <div
+                    key={task.id}
+                    onClick={() => onToggleTask(ticket.id, task.id, !task.completed)}
+                    className="flex items-center gap-3 p-3 rounded-xl neu-card hover:bg-cyan-50/70 dark:hover:bg-white/5 transition-colors cursor-pointer border border-slate-200/80 dark:border-white/5"
                   >
-                    {task.title}
-                  </span>
-                  {task.completedAt && (
-                    <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400 font-semibold">
-                      Done {new Date(task.completedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    <input
+                      type="checkbox"
+                      checked={task.completed}
+                      onChange={() => {}}
+                      className="rounded border-slate-400 dark:border-slate-700 bg-white dark:bg-slate-950 text-cyan-600 focus:ring-0 cursor-pointer"
+                    />
+                    <span
+                      className={`text-xs flex-1 font-semibold ${
+                        task.completed ? 'line-through text-slate-400 dark:text-slate-500' : 'text-slate-900 dark:text-slate-100'
+                      }`}
+                    >
+                      {task.title}
                     </span>
-                  )}
-                </div>
-              ))}
+                    {task.completedAt && (
+                      <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400 font-semibold">
+                        Done {new Date(task.completedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                      </span>
+                    )}
+                  </div>
+                ))}
 
-              <form onSubmit={handleCreateTask} className="flex gap-2 pt-2">
-                <input
-                  type="text"
-                  placeholder="Add new checklist task (e.g. Verify firmware, Run diagnostics)..."
-                  value={newTaskTitle}
-                  onChange={(e) => setNewTaskTitle(e.target.value)}
-                  className="flex-1 px-3 py-2 text-xs neu-input rounded-xl text-slate-900 dark:text-slate-100 placeholder-slate-500 font-medium focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  className="neu-btn px-4 py-2 text-xs font-bold text-slate-800 dark:text-slate-200 rounded-xl cursor-pointer"
-                >
-                  Add Task
-                </button>
-              </form>
+                <form onSubmit={handleCreateTask} className="flex gap-2 pt-2">
+                  <input
+                    type="text"
+                    placeholder="Add new checklist task (e.g. Verify firmware, Run diagnostics)..."
+                    value={newTaskTitle}
+                    onChange={(e) => setNewTaskTitle(e.target.value)}
+                    className="flex-1 px-3 py-2 text-xs neu-input rounded-xl text-slate-900 dark:text-slate-100 placeholder-slate-500 font-medium focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="neu-btn px-4 py-2 text-xs font-bold text-slate-800 dark:text-slate-200 rounded-xl cursor-pointer"
+                  >
+                    Add Task
+                  </button>
+                </form>
+              </div>
             </div>
-          </div>
+          )}
 
           {/* Conversation Timeline */}
           <div className="space-y-4">
@@ -1644,6 +1692,102 @@ export const TicketDetailView: React.FC<TicketDetailViewProps> = ({
                 </>
               )}
             </div>
+
+            {/* Assigned Device Model (Strictly Assigned by IT Technicians) */}
+            {showDeviceModelCard && (
+              <div className="p-3 rounded-xl bg-cyan-50/70 dark:bg-cyan-950/25 border border-cyan-200/90 dark:border-cyan-800/40 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-[11px] font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                    <Laptop className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400" />
+                    Assigned Device Model
+                  </label>
+                  <span className="text-[10px] text-cyan-700 dark:text-cyan-400 font-semibold">
+                    Technician Assigned
+                  </span>
+                </div>
+
+                {canManageAgentWorkflow ? (
+                  <div className="space-y-2">
+                    {!customDeviceModelMode ? (
+                      <select
+                        value={ticket.assignedDeviceModel || ''}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === '__custom__') {
+                            setCustomDeviceModelMode(true);
+                            setCustomDeviceModelInput(ticket.assignedDeviceModel || '');
+                            return;
+                          }
+                          onUpdateTicket(ticket.id, { assignedDeviceModel: val });
+                          setPrintToast(
+                            val ? `✓ Assigned device model: ${val}` : '✓ Cleared assigned device model'
+                          );
+                          setTimeout(() => setPrintToast(null), 3000);
+                        }}
+                        className="w-full px-2.5 py-1.5 text-xs font-semibold neu-select bg-white dark:bg-slate-900 border border-slate-300 dark:border-white/10 rounded-lg text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500 cursor-pointer"
+                      >
+                        <option value="">Pending Technician Selection...</option>
+                        {availablePreferredDeviceModels.map((model) => (
+                          <option key={model} value={model}>
+                            {model}
+                          </option>
+                        ))}
+                        {ticket.assignedDeviceModel &&
+                          !availablePreferredDeviceModels.includes(ticket.assignedDeviceModel) && (
+                            <option value={ticket.assignedDeviceModel}>
+                              {ticket.assignedDeviceModel} (Custom)
+                            </option>
+                          )}
+                        <option value="__custom__">+ Enter Custom Device Model...</option>
+                      </select>
+                    ) : (
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={customDeviceModelInput}
+                          onChange={(e) => setCustomDeviceModelInput(e.target.value)}
+                          placeholder="Enter exact hardware model..."
+                          className="flex-1 px-2.5 py-1.5 text-xs neu-input rounded-lg focus:outline-none"
+                          autoFocus
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const val = customDeviceModelInput.trim();
+                            if (!val) return;
+                            onUpdateTicket(ticket.id, { assignedDeviceModel: val });
+                            setCustomDeviceModelMode(false);
+                            setPrintToast(`✓ Assigned device model: ${val}`);
+                            setTimeout(() => setPrintToast(null), 3000);
+                          }}
+                          className="px-2.5 py-1.5 text-[11px] font-bold rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white cursor-pointer"
+                        >
+                          Assign
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCustomDeviceModelMode(false)}
+                          className="px-2 py-1.5 text-[11px] rounded-lg text-slate-600 dark:text-slate-400 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+                    <p className="text-[10px] text-slate-600 dark:text-slate-400 font-medium">
+                      {availablePreferredDeviceModels.length > 0
+                        ? `Select from ${availablePreferredDeviceModels.length} admin-approved model${availablePreferredDeviceModels.length === 1 ? '' : 's'} for this service offering.`
+                        : 'End-users cannot pick a device model. Assign the approved hardware model here.'}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="px-3 py-2 text-xs font-semibold rounded-lg bg-white/80 dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-slate-800 dark:text-slate-200 flex items-center justify-between gap-2">
+                    <span className={ticket.assignedDeviceModel ? 'font-bold text-cyan-800 dark:text-cyan-300' : 'text-slate-500 dark:text-slate-400 italic'}>
+                      {ticket.assignedDeviceModel || 'Pending IT Technician Assignment'}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Related Assets */}
             <div>

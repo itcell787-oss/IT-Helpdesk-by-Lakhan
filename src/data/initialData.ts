@@ -794,8 +794,13 @@ export const initialServiceCatalog: ServiceCatalogItem[] = [
     approverRole: 'manager',
     defaultTeamId: 'team-workplace',
     defaultPriority: 'normal',
+    preferredDeviceModels: [
+      'MacBook Pro 14" M3 Pro',
+      'MacBook Pro 16" M3 Max',
+      'Dell Precision 5680 64GB',
+      'Lenovo ThinkPad X1 Carbon 32GB',
+    ],
     fields: [
-      { id: 'f_laptop_model', label: 'Preferred Device Model', type: 'select', required: true, options: ['MacBook Pro 14" M3 Pro', 'MacBook Pro 16" M3 Max', 'Dell Precision 5680 64GB', 'Lenovo ThinkPad X1 Carbon 32GB'] },
       { id: 'f_business_justification', label: 'Business Justification', type: 'textarea', required: true },
       { id: 'f_delivery_location', label: 'Delivery Office Location or Remote Address', type: 'text', required: true },
     ],

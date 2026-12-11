@@ -3592,6 +3592,255 @@ async function runTestSuite() {
 
   await testBatchAssetsAndPrintBranding();
 
+  // -------------------------------------------------------------
+  // Test: Comprehensive RBAC Lockdown & Service Catalog Preferred Device Models (Technician-Only Assignment)
+  // -------------------------------------------------------------
+  console.log('\n🔒 Testing Comprehensive RBAC Lockdown & Technician-Only Catalog Device Models...');
+  const testRbacLockdownAndCatalogDeviceModels = async () => {
+    const app = express();
+    app.use(express.json());
+    app.use('/api', apiRouter);
+
+    const server = await new Promise<http.Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    try {
+      const addr = server.address() as { port: number };
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+      const users = db.get('users') || [];
+      const superadmin = users.find((u) => u.role === 'superadmin')!;
+      const manager = users.find((u) => u.role === 'manager')!;
+      const technician = users.find((u) => u.role === 'technician')!;
+      const requester = users.find((u) => u.role === 'requester')!;
+
+      // Ensure manager has an active, non-revoked login session (previous test force-logged out manager)
+      const mgrLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: manager.email, password: manager.password || 'MgrLive@123', portalType: 'admin' }),
+      });
+      const mgrLoginJson = (await mgrLoginRes.json()) as any;
+      const mgrSessionToken = String(mgrLoginJson?.sessionToken || '');
+
+      const saHeaders = { 'Content-Type': 'application/json', 'x-user-id': superadmin.id };
+      const mgrHeaders = {
+        'Content-Type': 'application/json',
+        'x-user-id': manager.id,
+        ...(mgrSessionToken ? { 'x-session-token': mgrSessionToken } : {}),
+      };
+      const techHeaders = { 'Content-Type': 'application/json', 'x-user-id': technician.id };
+      const reqHeaders = { 'Content-Type': 'application/json', 'x-user-id': requester.id };
+
+      // 1. Passwords & Pre-Shared Keys are stripped for non-admin sessions/settings
+      const reqSessionRes = await fetch(`${baseUrl}/api/session`, { headers: { 'x-user-id': requester.id } });
+      const reqSessionJson = (await reqSessionRes.json()) as any;
+      const mgrSettingsRes = await fetch(`${baseUrl}/api/system-settings`, { headers: mgrHeaders });
+      const mgrSettingsJson = (await mgrSettingsRes.json()) as any;
+      const reqUsersRes = await fetch(`${baseUrl}/api/users`, { headers: { 'x-user-id': requester.id } });
+      const reqUsersJson = (await reqUsersRes.json()) as any[];
+      assert(
+        'Session, Users, and System Settings never leak user passwords or preSharedKey to requesters/managers',
+        reqSessionRes.status === 200 &&
+          !reqSessionJson.user?.password &&
+          !(reqSessionJson.availableUsers || []).some((u: any) => 'password' in u) &&
+          !reqSessionJson.organization?.preSharedKey &&
+          !mgrSettingsJson?.preSharedKey &&
+          !reqUsersJson.some((u: any) => 'password' in u)
+      );
+
+      // 2. Privileged Superadmin / Admin endpoints reject Requester (403), Manager (403), and Guest (401)
+      const [
+        reqSwitch,
+        mgrSwitch,
+        reqSysPatch,
+        mgrSysPatch,
+        reqMailGw,
+        mgrMailGw,
+        reqSimMail,
+        mgrSimMail,
+        reqBackups,
+        mgrBackups,
+        reqStats,
+        mgrStats,
+        reqAudit,
+        mgrAudit,
+        reqReports,
+        mgrReports,
+        reqAutoCreate,
+        mgrAutoCreate,
+        reqSlaPatch,
+        mgrSlaPatch,
+        reqPurge,
+        mgrPurge,
+        reqCatalogPatch,
+        mgrCatalogPatch,
+        anonSysPatch,
+      ] = await Promise.all([
+        fetch(`${baseUrl}/api/session/switch`, { method: 'POST', headers: reqHeaders, body: JSON.stringify({ userId: superadmin.id }) }),
+        fetch(`${baseUrl}/api/session/switch`, { method: 'POST', headers: mgrHeaders, body: JSON.stringify({ userId: superadmin.id }) }),
+        fetch(`${baseUrl}/api/system-settings`, { method: 'PATCH', headers: reqHeaders, body: JSON.stringify({ requireEmailLogin: false }) }),
+        fetch(`${baseUrl}/api/system-settings`, { method: 'PATCH', headers: mgrHeaders, body: JSON.stringify({ requireEmailLogin: false }) }),
+        fetch(`${baseUrl}/api/email/default-gateway`, { headers: { 'x-user-id': requester.id } }),
+        fetch(`${baseUrl}/api/email/default-gateway`, { headers: mgrHeaders }),
+        fetch(`${baseUrl}/api/email/simulate-inbound`, { method: 'POST', headers: reqHeaders, body: JSON.stringify({ fromEmail: 'a@b.com', subject: 'x', body: 'y' }) }),
+        fetch(`${baseUrl}/api/email/simulate-inbound`, { method: 'POST', headers: mgrHeaders, body: JSON.stringify({ fromEmail: 'a@b.com', subject: 'x', body: 'y' }) }),
+        fetch(`${baseUrl}/api/system/backups`, { headers: { 'x-user-id': requester.id } }),
+        fetch(`${baseUrl}/api/system/backups`, { headers: mgrHeaders }),
+        fetch(`${baseUrl}/api/superadmin/stats`, { headers: { 'x-user-id': requester.id } }),
+        fetch(`${baseUrl}/api/superadmin/stats`, { headers: mgrHeaders }),
+        fetch(`${baseUrl}/api/audit-logs`, { headers: { 'x-user-id': requester.id } }),
+        fetch(`${baseUrl}/api/audit-logs`, { headers: mgrHeaders }),
+        fetch(`${baseUrl}/api/reports/metrics`, { headers: { 'x-user-id': requester.id } }),
+        fetch(`${baseUrl}/api/reports/metrics`, { headers: mgrHeaders }),
+        fetch(`${baseUrl}/api/automation-rules`, { method: 'POST', headers: reqHeaders, body: JSON.stringify({ name: 'Rogue Rule' }) }),
+        fetch(`${baseUrl}/api/automation-rules`, { method: 'POST', headers: mgrHeaders, body: JSON.stringify({ name: 'Rogue Rule' }) }),
+        fetch(`${baseUrl}/api/sla-policies/sla-critical`, { method: 'PATCH', headers: reqHeaders, body: JSON.stringify({ resolutionTimeMinutes: 999 }) }),
+        fetch(`${baseUrl}/api/sla-policies/sla-critical`, { method: 'PATCH', headers: mgrHeaders, body: JSON.stringify({ resolutionTimeMinutes: 999 }) }),
+        fetch(`${baseUrl}/api/superadmin/tickets/purge`, { method: 'POST', headers: reqHeaders, body: JSON.stringify({ olderThanDays: 1 }) }),
+        fetch(`${baseUrl}/api/superadmin/tickets/purge`, { method: 'POST', headers: mgrHeaders, body: JSON.stringify({ olderThanDays: 1 }) }),
+        fetch(`${baseUrl}/api/service-catalog/cat-new-laptop`, { method: 'PATCH', headers: reqHeaders, body: JSON.stringify({ title: 'Hacked' }) }),
+        fetch(`${baseUrl}/api/service-catalog/cat-new-laptop`, { method: 'PATCH', headers: mgrHeaders, body: JSON.stringify({ title: 'Hacked' }) }),
+        fetch(`${baseUrl}/api/system-settings`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ requireEmailLogin: false }) }),
+      ]);
+
+      assert(
+        'Requester and Manager receive 403 (and unauthenticated 401) across all Admin/Superadmin settings, gateway, backups, audit, reports, SLA, automation, purge, and catalog mutation endpoints',
+        reqSwitch.status === 403 &&
+          mgrSwitch.status === 403 &&
+          reqSysPatch.status === 403 &&
+          mgrSysPatch.status === 403 &&
+          reqMailGw.status === 403 &&
+          mgrMailGw.status === 403 &&
+          reqSimMail.status === 403 &&
+          mgrSimMail.status === 403 &&
+          reqBackups.status === 403 &&
+          mgrBackups.status === 403 &&
+          reqStats.status === 403 &&
+          mgrStats.status === 403 &&
+          reqAudit.status === 403 &&
+          mgrAudit.status === 403 &&
+          reqReports.status === 403 &&
+          mgrReports.status === 403 &&
+          reqAutoCreate.status === 403 &&
+          mgrAutoCreate.status === 403 &&
+          reqSlaPatch.status === 403 &&
+          mgrSlaPatch.status === 403 &&
+          reqPurge.status === 403 &&
+          mgrPurge.status === 403 &&
+          reqCatalogPatch.status === 403 &&
+          mgrCatalogPatch.status === 403 &&
+          anonSysPatch.status === 401
+      );
+
+      // 3. Super Admin updates Service Catalog Preferred Device Model List
+      const updatedModels = [
+        'MacBook Pro 14" M4 Pro',
+        'Dell Latitude 7450 32GB',
+        'Lenovo ThinkPad T14 Gen 5',
+      ];
+      const saCatalogPatchRes = await fetch(`${baseUrl}/api/service-catalog/cat-new-laptop`, {
+        method: 'PATCH',
+        headers: saHeaders,
+        body: JSON.stringify({ preferredDeviceModels: updatedModels }),
+      });
+      const saCatalogPatchJson = (await saCatalogPatchRes.json()) as any;
+      const getCatalogRes = await fetch(`${baseUrl}/api/service-catalog`, { headers: { 'x-user-id': requester.id } });
+      const getCatalogJson = (await getCatalogRes.json()) as any[];
+      const laptopOffering = getCatalogJson.find((c) => c.id === 'cat-new-laptop');
+      const hasAnyUserDeviceModelField = (laptopOffering?.fields || []).some((f: any) =>
+        /device\s*model|preferred\s*(device\s*)?model|laptop\s*model/i.test(`${f.id || ''} ${f.label || ''}`)
+      );
+      assert(
+        'Super Admin can edit Preferred Device Model List and offering exposes zero user-selectable device model fields',
+        saCatalogPatchRes.status === 200 &&
+          Array.isArray(saCatalogPatchJson.preferredDeviceModels) &&
+          saCatalogPatchJson.preferredDeviceModels.length === 3 &&
+          saCatalogPatchJson.preferredDeviceModels[0] === 'MacBook Pro 14" M4 Pro' &&
+          !hasAnyUserDeviceModelField
+      );
+
+      // 4. Requester submitting catalog request CANNOT choose device model even if tampering formData
+      const reqCatalogSubmit = await fetch(`${baseUrl}/api/service-catalog/request`, {
+        method: 'POST',
+        headers: reqHeaders,
+        body: JSON.stringify({
+          catalogItemId: 'cat-new-laptop',
+          formData: {
+            f_laptop_model: 'MacBook Pro 16" M3 Max',
+            'Preferred Device Model': 'MacBook Pro 16" M3 Max',
+            f_business_justification: 'Upgrading workstation for build pipelines',
+            f_delivery_location: 'HQ Floor 3 Desk 12',
+          },
+        }),
+      });
+      const reqCatalogSubmitJson = (await reqCatalogSubmit.json()) as any;
+      const createdCatTicket = reqCatalogSubmitJson?.ticket;
+      assert(
+        'Service Catalog request strips user-supplied device model, leaves assignedDeviceModel unassigned, and carries preferredDeviceModels for technicians',
+        reqCatalogSubmit.status === 201 &&
+          Boolean(createdCatTicket?.id) &&
+          createdCatTicket.catalogItemId === 'cat-new-laptop' &&
+          !createdCatTicket.assignedDeviceModel &&
+          !createdCatTicket.customFields?.f_laptop_model &&
+          !createdCatTicket.customFields?.['Preferred Device Model'] &&
+          Array.isArray(createdCatTicket.preferredDeviceModels) &&
+          createdCatTicket.preferredDeviceModels.includes('Dell Latitude 7450 32GB')
+      );
+
+      // 5. Requester & Manager CANNOT assign device model or add subtasks/worklogs on ticket; Technician CAN assign device model
+      const [reqAssignModel, mgrAssignModel, reqAddTask, mgrAddTask, techAssignModel] = await Promise.all([
+        fetch(`${baseUrl}/api/tickets/${createdCatTicket.id}`, {
+          method: 'PATCH',
+          headers: reqHeaders,
+          body: JSON.stringify({ assignedDeviceModel: 'MacBook Pro 14" M4 Pro' }),
+        }),
+        fetch(`${baseUrl}/api/tickets/${createdCatTicket.id}`, {
+          method: 'PATCH',
+          headers: mgrHeaders,
+          body: JSON.stringify({ assignedDeviceModel: 'MacBook Pro 14" M4 Pro' }),
+        }),
+        fetch(`${baseUrl}/api/tickets/${createdCatTicket.id}/tasks`, {
+          method: 'POST',
+          headers: reqHeaders,
+          body: JSON.stringify({ title: 'Unauthorized subtask' }),
+        }),
+        fetch(`${baseUrl}/api/tickets/${createdCatTicket.id}/tasks`, {
+          method: 'POST',
+          headers: mgrHeaders,
+          body: JSON.stringify({ title: 'Unauthorized manager subtask' }),
+        }),
+        fetch(`${baseUrl}/api/tickets/${createdCatTicket.id}`, {
+          method: 'PATCH',
+          headers: techHeaders,
+          body: JSON.stringify({ assignedDeviceModel: 'Dell Latitude 7450 32GB' }),
+        }),
+      ]);
+      const techAssignModelJson = (await techAssignModel.json()) as any;
+      const ticketDetailAfterTech = await fetch(`${baseUrl}/api/tickets/${createdCatTicket.id}`, {
+        headers: { 'x-user-id': requester.id },
+      });
+      const ticketDetailAfterTechJson = (await ticketDetailAfterTech.json()) as any;
+      assert(
+        'Requester & Manager are blocked (403) from assigning device model or creating tasks; Technician cleanly assigns preferred device model',
+        reqAssignModel.status === 403 &&
+          mgrAssignModel.status === 403 &&
+          reqAddTask.status === 403 &&
+          mgrAddTask.status === 403 &&
+          techAssignModel.status === 200 &&
+          techAssignModelJson.assignedDeviceModel === 'Dell Latitude 7450 32GB' &&
+          ticketDetailAfterTechJson.ticket?.assignedDeviceModel === 'Dell Latitude 7450 32GB' &&
+          Array.isArray(ticketDetailAfterTechJson.tasks) &&
+          ticketDetailAfterTechJson.tasks.length === 0
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  };
+
+  await testRbacLockdownAndCatalogDeviceModels();
+
   try {
     fs.copyFileSync('data/database.seed.json', 'data/database.json');
     if (fs.existsSync('data/database.json.bak')) {
