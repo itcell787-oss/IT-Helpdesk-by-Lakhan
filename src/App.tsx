@@ -25,7 +25,7 @@ import {
   TechnicianFirstLoginTimerModal,
   TechnicianRegularizationModal,
 } from './components/TechnicianShiftTimer';
-import { api } from './services/api';
+import { api, clearStoredSession, SESSION_REVOKED_EVENT } from './services/api';
 import {
   Ticket,
   TicketComment,
@@ -202,38 +202,96 @@ export default function App() {
 
   const [firstLoginTimerDismissed, setFirstLoginTimerDismissed] = useState(false);
   const [liveOnlineUsersCount, setLiveOnlineUsersCount] = useState<number>(0);
+  const forcedLogoutGuardRef = useRef<boolean>(false);
 
-  // Keep authenticated session presence live via lightweight heartbeat & refresh Super Admin online count
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    setTimeout(() => setToastMessage(null), 4000);
+  }, []);
+
+  const handleForcedSessionEnd = useCallback(
+    (reason?: string) => {
+      if (forcedLogoutGuardRef.current) return;
+      forcedLogoutGuardRef.current = true;
+      clearStoredSession();
+      try {
+        sessionStorage.removeItem('settings_active_tab');
+      } catch {}
+      setCurrentUser(null);
+      setIsNewTicketOpen(false);
+      setSelectedTicketId(null);
+      setFirstLoginTimerDismissed(false);
+      setLiveOnlineUsersCount(0);
+      setActiveView('portal');
+      setPortalInitialTab('home');
+      setIsLoginModalOpen(true);
+      showToast(reason || 'Your session was ended by an administrator. Please sign in again.');
+      setTimeout(() => {
+        forcedLogoutGuardRef.current = false;
+      }, 1500);
+    },
+    [showToast]
+  );
+
+  // Immediately sign out this tab whenever the server revokes/terminates the session (no manual refresh required)
+  useEffect(() => {
+    const onSessionRevoked = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ message?: string }>).detail;
+      handleForcedSessionEnd(detail?.message);
+    };
+    window.addEventListener(SESSION_REVOKED_EVENT, onSessionRevoked);
+    return () => {
+      window.removeEventListener(SESSION_REVOKED_EVENT, onSessionRevoked);
+    };
+  }, [handleForcedSessionEnd]);
+
+  // Keep authenticated session presence live via fast heartbeat (detects admin force-logout within seconds)
   useEffect(() => {
     if (!currentUser) {
       setLiveOnlineUsersCount(0);
       return;
     }
+    let cancelled = false;
+    let lastLiveCountFetchMs = 0;
+
     const ping = () => {
-      api.sendHeartbeat().catch(() => {});
-      if (currentUser.role === 'superadmin') {
+      api
+        .sendHeartbeat()
+        .then((res) => {
+          if (cancelled) return;
+          if (res && (res.revoked || res.active === false)) {
+            handleForcedSessionEnd();
+          }
+        })
+        .catch(() => {});
+
+      const nowMs = Date.now();
+      if (currentUser.role === 'superadmin' && nowMs - lastLiveCountFetchMs >= 20_000) {
+        lastLiveCountFetchMs = nowMs;
         api
           .getSuperadminLiveUsers()
-          .then((res) => setLiveOnlineUsersCount(res?.summary?.onlineCount || 0))
+          .then((res) => {
+            if (!cancelled) setLiveOnlineUsersCount(res?.summary?.onlineCount || 0);
+          })
           .catch(() => {});
       }
     };
+
     ping();
-    const interval = setInterval(ping, 30_000);
+    const interval = setInterval(ping, 4_000);
     const onVisibility = () => {
       if (document.visibilityState === 'visible') ping();
     };
+    const onFocus = () => ping();
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocus);
     return () => {
+      cancelled = true;
       clearInterval(interval);
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocus);
     };
-  }, [currentUser]);
-
-  const showToast = (msg: string) => {
-    setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3500);
-  };
+  }, [currentUser, handleForcedSessionEnd]);
 
   const technicianAttendance = useTechnicianAttendance(currentUser, showToast);
 
@@ -675,7 +733,7 @@ export default function App() {
       loadData();
       return created;
     } catch (err: any) {
-      alert(`Error creating ticket: ${err.message}`);
+      showToast(err.message || 'Error creating ticket');
       throw err;
     }
   };
@@ -1093,13 +1151,18 @@ export default function App() {
     }
   };
 
-  const handleRequestCatalog = async (catalogItemId: string, formData: Record<string, any>) => {
+  const handleRequestCatalog = async (catalogItemId: string, formData: Record<string, any>): Promise<boolean> => {
+    if (!currentUser) {
+      showToast('Please sign in to submit a Service Catalog request.');
+      setIsLoginModalOpen(true);
+      return false;
+    }
     try {
       const res = await api.requestCatalogItem(catalogItemId, formData, {
-        requesterId: currentUser?.id,
-        requesterName: currentUser?.name,
-        requesterEmail: currentUser?.email,
-        requesterEmployeeCode: currentUser?.employeeCode,
+        requesterId: currentUser.id,
+        requesterName: currentUser.name,
+        requesterEmail: currentUser.email,
+        requesterEmployeeCode: currentUser.employeeCode,
       });
       setTickets((prev) => [res.ticket, ...prev]);
       if (res.approval) {
@@ -1112,13 +1175,15 @@ export default function App() {
       } else {
         showToast(`Service request lodged [${res.ticket.id}]!`);
       }
-      if (currentUser?.role === 'requester') {
+      if (currentUser.role === 'requester') {
         setActiveView('portal');
         setPortalInitialTab('catalog-status');
       }
       loadData();
+      return true;
     } catch (err: any) {
       showToast(err.message || 'Failed to submit service catalog request.');
+      return false;
     }
   };
 

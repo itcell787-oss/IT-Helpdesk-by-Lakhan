@@ -196,8 +196,54 @@ export const activeSessions = new Map<string, ActiveSession>();
 const ONLINE_IDLE_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes without activity = offline
 const lastSeenPersistTracker = new Map<string, number>();
 const revokedSessionTokens = new Set<string>();
+const forceLoggedOutUsers = new Map<string, number>();
+
+export function isRequestSessionRevoked(req: Request): boolean {
+  const rawToken = ((req.headers['x-session-token'] as string) || (req.query.sessionToken as string) || '').trim();
+  if (rawToken && revokedSessionTokens.has(rawToken)) {
+    return true;
+  }
+  const headerUserId = (typeof req.headers['x-user-id'] === 'string' ? req.headers['x-user-id'] : '').trim();
+  if (headerUserId && forceLoggedOutUsers.has(headerUserId)) {
+    // Only allow if caller presents a live, non-revoked session token belonging to this user (from a fresh re-login)
+    const live = rawToken ? activeSessions.get(rawToken) : undefined;
+    if (!live || live.userId !== headerUserId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const REVOKED_SESSION_BYPASS_PATHS = new Set([
+  '/health',
+  '/session',
+  '/session/switch',
+  '/auth/login',
+  '/auth/logout',
+  '/auth/register',
+  '/auth/heartbeat',
+  '/auth/set-password-psk',
+  '/approvals/email-action',
+]);
+
+// Immediately reject any API request carrying a revoked or force-terminated session
+apiRouter.use((req: Request, res: Response, next) => {
+  if (REVOKED_SESSION_BYPASS_PATHS.has(req.path)) {
+    return next();
+  }
+  if (isRequestSessionRevoked(req)) {
+    return res.status(401).json({
+      error: 'Your session was ended by an administrator. Please sign in again.',
+      sessionRevoked: true,
+    });
+  }
+  next();
+});
 
 function ensureActiveSession(req: Request, user: User): ActiveSession | null {
+  if (isRequestSessionRevoked(req)) {
+    return null;
+  }
   const rawToken = ((req.headers['x-session-token'] as string) || (req.query.sessionToken as string) || '').trim();
   if (rawToken && revokedSessionTokens.has(rawToken)) {
     return null;
@@ -297,6 +343,9 @@ function parseDeviceLabel(userAgent?: string): string | null {
 
 // Helper to retrieve the current session user for this specific request / client device
 export function getOptionalActor(req: Request): User | null {
+  if (isRequestSessionRevoked(req)) {
+    return null;
+  }
   const token = (req.headers['x-session-token'] as string) || (req.query.sessionToken as string);
   if (token && revokedSessionTokens.has(token)) {
     return null;
@@ -536,7 +585,8 @@ apiRouter.get('/system/status', (req: Request, res: Response) => {
 // Session & Auth (Isolated Per Client PC / Browser)
 // -------------------------------------------------------------
 apiRouter.get('/session', (req: Request, res: Response) => {
-  const currentUser = getOptionalActor(req);
+  const revoked = isRequestSessionRevoked(req);
+  const currentUser = revoked ? null : getOptionalActor(req);
   const users = db.get('users');
   const organizations = db.get('organizations');
   let token = (req.headers['x-session-token'] as string) || (req.query.sessionToken as string) || null;
@@ -558,6 +608,7 @@ apiRouter.get('/session', (req: Request, res: Response) => {
     organization: currentOrg,
     availableUsers: users,
     sessionToken: currentUser ? token : null,
+    ...(revoked ? { sessionRevoked: true } : {}),
   });
 });
 
@@ -626,6 +677,7 @@ apiRouter.post('/auth/login', (req: Request, res: Response) => {
 
   // Generate isolated session token for this PC / browser instance
   const nowIso = new Date().toISOString();
+  forceLoggedOutUsers.delete(user.id);
   const sessionToken = `sess_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
   activeSessions.set(sessionToken, {
     token: sessionToken,
@@ -688,9 +740,8 @@ apiRouter.post('/auth/logout', (req: Request, res: Response) => {
 });
 
 apiRouter.post('/auth/heartbeat', (req: Request, res: Response) => {
-  const token = ((req.headers['x-session-token'] as string) || (req.query.sessionToken as string) || '').trim();
   const nowIso = new Date().toISOString();
-  if (token && revokedSessionTokens.has(token)) {
+  if (isRequestSessionRevoked(req)) {
     return res.json({ ok: true, active: false, revoked: true, serverTime: nowIso });
   }
   const actor = getOptionalActor(req);
@@ -735,6 +786,7 @@ apiRouter.post('/auth/set-password-psk', (req: Request, res: Response) => {
   user.lastSeenAt = pskNowIso;
   db.set('users', users);
 
+  forceLoggedOutUsers.delete(user.id);
   const sessionToken = `sess_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
   activeSessions.set(sessionToken, {
     token: sessionToken,
@@ -781,7 +833,11 @@ apiRouter.post('/session/switch', (req: Request, res: Response) => {
     }
   }
 
-  const token = existingToken || `sess_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
+  forceLoggedOutUsers.delete(user.id);
+  const token =
+    existingToken && !revokedSessionTokens.has(existingToken)
+      ? existingToken
+      : `sess_${Date.now()}_${Math.random().toString(36).substring(2, 10)}`;
   activeSessions.set(token, {
     token,
     userId: user.id,
@@ -1613,6 +1669,7 @@ apiRouter.post('/auth/register', (req: Request, res: Response) => {
   db.set('users', [...users, newUser]);
 
   const nowIso = newUser.lastLoginAt!;
+  forceLoggedOutUsers.delete(newUser.id);
   const sessionToken = `sess-${Date.now()}-${Math.random().toString(36).substring(2, 10)}`;
   activeSessions.set(sessionToken, {
     token: sessionToken,
@@ -2479,7 +2536,7 @@ apiRouter.get('/tickets/:id', (req: Request, res: Response) => {
 });
 
 apiRouter.post('/tickets', (req: Request, res: Response) => {
-  const actor = getOptionalActor(req) || (db.get('currentUserId') ? db.get('users').find(u => u.id === db.get('currentUserId')) : null);
+  const actor = getOptionalActor(req);
   if (actor && actor.role === 'inventory_manager' && actor.privileges?.canManageTickets !== true) {
     return res.status(403).json({ error: 'Access denied: Inventory managers cannot create or manage tickets without ticket management privilege.' });
   }
@@ -2516,6 +2573,16 @@ apiRouter.post('/tickets', (req: Request, res: Response) => {
     return res.status(400).json({ error: 'Subject, description, and category are required' });
   }
 
+  // Never attribute an unauthenticated submission to Super Admin or another user
+  const cleanedRequesterEmail = typeof requesterEmail === 'string' ? requesterEmail.trim() : '';
+  const cleanedRequesterId =
+    typeof requesterId === 'string' && requesterId.trim() && requesterId.trim() !== 'guest'
+      ? requesterId.trim()
+      : '';
+  if (!actor && !cleanedRequesterEmail && !cleanedRequesterId) {
+    return res.status(400).json({ error: 'Please sign in or provide your email address before submitting a ticket.' });
+  }
+
   // Limit attachment size in tickets to 4 attachments per ticket & max 2 MB total attachment
   if (Array.isArray(attachments) && attachments.length > 4) {
     return res.status(400).json({ error: 'Maximum 4 attachments allowed per ticket.' });
@@ -2533,7 +2600,7 @@ apiRouter.post('/tickets', (req: Request, res: Response) => {
 
   // Require OTP verification ONLY if requireOtp is enabled in system settings
   const isStaffActor = actor && (actor.role === 'superadmin' || actor.role === 'admin' || actor.role === 'technician' || actor.role === 'manager');
-  const targetEmail = requesterEmail || (actor ? actor.email : '');
+  const targetEmail = cleanedRequesterEmail || (actor ? actor.email : '');
   if (requireOtp && targetEmail && !isStaffActor) {
     const otpRecords = db.get('otpRecords') || [];
     const isConfirmed =
@@ -2555,7 +2622,7 @@ apiRouter.post('/tickets', (req: Request, res: Response) => {
 
   const normalizedTargetEmail = typeof targetEmail === 'string' ? targetEmail.trim().toLowerCase() : '';
   const matchedUser = users.find(u => 
-    (requesterId && u.id === requesterId) || 
+    (cleanedRequesterId && u.id === cleanedRequesterId) || 
     (normalizedTargetEmail && (u.email || '').trim().toLowerCase() === normalizedTargetEmail)
   );
 
@@ -2622,9 +2689,9 @@ apiRouter.post('/tickets', (req: Request, res: Response) => {
     impact,
     urgency,
     channel,
-    requesterId: requesterId || matchedUser?.id || `guest-${Date.now()}`,
-    requesterName: requesterName || matchedUser?.name || (targetEmail ? targetEmail.split('@')[0] : 'Guest User'),
-    requesterEmail: targetEmail || matchedUser?.email || 'guest@portal.local',
+    requesterId: cleanedRequesterId || matchedUser?.id || (actor ? actor.id : `guest-${Date.now()}`),
+    requesterName: (typeof requesterName === 'string' && requesterName.trim()) || matchedUser?.name || (actor ? actor.name : targetEmail ? targetEmail.split('@')[0] : 'Guest User'),
+    requesterEmail: targetEmail || matchedUser?.email || (actor ? actor.email : 'guest@portal.local'),
     requesterEmployeeCode: req.body.requesterEmployeeCode || matchedUser?.employeeCode || (matchedUser?.name?.toLowerCase().includes('lakhan') ? 'CBPL2045' : undefined),
     organizationId: resolvedTicketOrg.id,
     organizationName: resolvedTicketOrg.name,
@@ -4162,13 +4229,32 @@ apiRouter.post('/service-catalog/request', async (req: Request, res: Response) =
 
   const users = db.get('users');
   const optionalActor = getOptionalActor(req);
-  const matchedUserById = requesterId ? users.find(u => u.id === requesterId) : null;
-  const matchedUserByEmail = requesterEmail ? users.find(u => u.email.toLowerCase() === requesterEmail.toLowerCase()) : null;
-  const requesterUser = matchedUserById || matchedUserByEmail || optionalActor || getActor(req);
+  const cleanReqId = typeof requesterId === 'string' && requesterId.trim() && requesterId.trim() !== 'guest' ? requesterId.trim() : '';
+  const cleanReqEmail = typeof requesterEmail === 'string' ? requesterEmail.trim() : '';
+  const matchedUserById = cleanReqId ? users.find(u => u.id === cleanReqId) : null;
+  const matchedUserByEmail = cleanReqEmail ? users.find(u => u.email.toLowerCase() === cleanReqEmail.toLowerCase()) : null;
+  const resolvedMatchedUser = matchedUserById || matchedUserByEmail || optionalActor || null;
 
-  const resolvedRequesterId = requesterId || requesterUser.id;
-  const resolvedRequesterName = requesterName || requesterUser.name;
-  const resolvedRequesterEmail = requesterEmail || requesterUser.email;
+  // Never fall back to Super Admin when user is logged out / unauthenticated
+  if (!resolvedMatchedUser && !cleanReqEmail) {
+    return res.status(401).json({
+      error: 'Please sign in to submit a Service Catalog request.',
+    });
+  }
+
+  const requesterUser: User = resolvedMatchedUser || {
+    id: cleanReqId || `guest-${Date.now()}`,
+    name: (typeof requesterName === 'string' && requesterName.trim()) || cleanReqEmail.split('@')[0] || 'Guest User',
+    email: cleanReqEmail,
+    role: 'requester',
+    organizationId: (db.get('organizations') || [])[0]?.id || 'org-lakhan-tech',
+    status: 'active',
+    createdAt: new Date().toISOString(),
+  };
+
+  const resolvedRequesterId = cleanReqId || requesterUser.id;
+  const resolvedRequesterName = (typeof requesterName === 'string' && requesterName.trim()) || requesterUser.name;
+  const resolvedRequesterEmail = cleanReqEmail || requesterUser.email;
   const resolvedRequesterEmpCode =
     requesterEmployeeCode ||
     requesterUser.employeeCode ||
@@ -6173,6 +6259,7 @@ apiRouter.post('/superadmin/live-users/:userId/force-logout', (req: Request, res
       terminatedCount++;
     }
   }
+  forceLoggedOutUsers.set(userId, Date.now());
 
   const nowIso = new Date().toISOString();
   persistUserPresenceTimestamps(userId, { lastLogoutAt: nowIso, lastSeenAt: nowIso });

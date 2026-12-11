@@ -267,6 +267,11 @@ export const PortalView: React.FC<PortalViewProps> = ({
   const [submitName, setSubmitName] = useState(currentUser?.name || '');
   const [submitEmail, setSubmitEmail] = useState(currentUser?.email || '');
   const [formLocationDesk, setFormLocationDesk] = useState('');
+
+  useEffect(() => {
+    setSubmitName(currentUser?.name || '');
+    setSubmitEmail(currentUser?.email || '');
+  }, [currentUser?.id, currentUser?.name, currentUser?.email]);
   const [isOtpVerified, setIsOtpVerified] = useState(!requireOtp);
   const [otpCode, setOtpCode] = useState('');
   const [otpSent, setOtpSent] = useState(false);

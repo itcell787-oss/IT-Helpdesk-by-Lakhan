@@ -22,7 +22,7 @@ import { ServiceCatalogItem, User } from '../types';
 interface ServiceCatalogViewProps {
   catalogItems: ServiceCatalogItem[];
   currentUser?: User | null;
-  onRequestItem: (catalogItemId: string, formData: Record<string, any>) => void;
+  onRequestItem: (catalogItemId: string, formData: Record<string, any>) => Promise<boolean> | boolean | void;
   onCreateCatalogItem?: (data: Partial<ServiceCatalogItem>) => void;
   onUpdateCatalogItem?: (id: string, data: Partial<ServiceCatalogItem>) => void;
   onDeleteCatalogItem?: (id: string) => void;
@@ -77,10 +77,11 @@ export const ServiceCatalogView: React.FC<ServiceCatalogViewProps> = ({
     }
   };
 
-  const handleFormSubmit = (e: React.FormEvent) => {
+  const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedItem) return;
-    onRequestItem(selectedItem.id, formData);
+    const ok = await onRequestItem(selectedItem.id, formData);
+    if (ok === false) return;
     setSubmitted(true);
     setTimeout(() => {
       setSubmitted(false);

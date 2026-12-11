@@ -31,6 +31,8 @@ import {
   LiveUsersMonitorResponse,
 } from '../types';
 
+export const SESSION_REVOKED_EVENT = 'helpdesk:session-revoked';
+
 function getSessionToken(): string {
   try {
     return localStorage.getItem('it_helpdesk_session_token') || '';
@@ -44,6 +46,26 @@ function getStoredUserId(): string {
     return localStorage.getItem('it_helpdesk_user_id') || '';
   } catch {
     return '';
+  }
+}
+
+export function clearStoredSession(): void {
+  try {
+    localStorage.removeItem('it_helpdesk_session_token');
+    localStorage.removeItem('it_helpdesk_user_id');
+  } catch {}
+}
+
+function notifySessionRevoked(message?: string): void {
+  clearStoredSession();
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent(SESSION_REVOKED_EVENT, {
+        detail: {
+          message: message || 'Your session was ended by an administrator. Please sign in again.',
+        },
+      })
+    );
   }
 }
 
@@ -70,6 +92,9 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 
   if (!res.ok) {
     const errorData = await res.json().catch(() => ({ error: res.statusText }));
+    if (res.status === 401 && errorData?.sessionRevoked) {
+      notifySessionRevoked(errorData.error);
+    }
     throw new Error(errorData.error || `HTTP error ${res.status}`);
   }
 
@@ -78,8 +103,17 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 
 export const api = {
   // Session & Auth (Isolated per client device / PC)
-  async getSession(): Promise<{ user: User | null; organization: Organization; availableUsers: User[]; sessionToken?: string | null }> {
-    const data = await request<{ user: User | null; organization: Organization; availableUsers: User[]; sessionToken?: string | null }>('/api/session');
+  async getSession(): Promise<{ user: User | null; organization: Organization; availableUsers: User[]; sessionToken?: string | null; sessionRevoked?: boolean }> {
+    const hadCredentials = Boolean(getSessionToken() || getStoredUserId());
+    const data = await request<{ user: User | null; organization: Organization; availableUsers: User[]; sessionToken?: string | null; sessionRevoked?: boolean }>('/api/session');
+    if (data.sessionRevoked) {
+      if (hadCredentials) {
+        notifySessionRevoked();
+      } else {
+        clearStoredSession();
+      }
+      return data;
+    }
     if (data.sessionToken) {
       try {
         localStorage.setItem('it_helpdesk_session_token', data.sessionToken);
@@ -88,10 +122,7 @@ export const api = {
         }
       } catch {}
     } else if (!data.user) {
-      try {
-        localStorage.removeItem('it_helpdesk_session_token');
-        localStorage.removeItem('it_helpdesk_user_id');
-      } catch {}
+      clearStoredSession();
     }
     return data;
   },
@@ -116,18 +147,20 @@ export const api = {
         method: 'POST',
       });
     } finally {
-      try {
-        localStorage.removeItem('it_helpdesk_session_token');
-        localStorage.removeItem('it_helpdesk_user_id');
-      } catch {}
+      clearStoredSession();
     }
     return { success: true };
   },
 
-  async sendHeartbeat(): Promise<{ ok: boolean; active: boolean; sessionToken?: string; serverTime: string }> {
-    const data = await request<{ ok: boolean; active: boolean; sessionToken?: string; serverTime: string }>('/api/auth/heartbeat', {
+  async sendHeartbeat(): Promise<{ ok: boolean; active: boolean; revoked?: boolean; sessionToken?: string; serverTime: string }> {
+    const hadCredentials = Boolean(getSessionToken() || getStoredUserId());
+    const data = await request<{ ok: boolean; active: boolean; revoked?: boolean; sessionToken?: string; serverTime: string }>('/api/auth/heartbeat', {
       method: 'POST',
     });
+    if (data?.revoked || (hadCredentials && data?.active === false)) {
+      notifySessionRevoked();
+      return data;
+    }
     if (data?.sessionToken) {
       try {
         localStorage.setItem('it_helpdesk_session_token', data.sessionToken);

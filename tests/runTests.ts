@@ -3420,6 +3420,171 @@ async function runTestSuite() {
         });
         assert('Technician can start a new shift timer after submitting regularization', unlockedStartRes.status === 200);
       }
+
+      // --- Force-Logout Immediate Revocation & No Super Admin Identity Attribution ---
+      const catalogItemForForceTest = (db.get('serviceCatalog') || [])[0];
+      assert('Service catalog item exists for force-logout attribution test', Boolean(catalogItemForForceTest));
+
+      // Log in both a regular user and a manager, then force-logout both from Super Admin
+      const userForceLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: targetEmployee.email, password: 'LiveTest@123', portalType: 'user' }),
+      });
+      const userForceLoginJson = (await userForceLoginRes.json()) as any;
+      const userRevokeToken = String(userForceLoginJson?.sessionToken || '');
+
+      // Ensure manager has a known password for login test
+      const usersBeforeMgrForce = db.get('users') || [];
+      const mgrIdx = usersBeforeMgrForce.findIndex((u) => u.id === managerUser.id);
+      if (mgrIdx !== -1) {
+        usersBeforeMgrForce[mgrIdx] = { ...usersBeforeMgrForce[mgrIdx], password: 'MgrLive@123' };
+        db.set('users', usersBeforeMgrForce);
+      }
+      const mgrForceLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: managerUser.email, password: 'MgrLive@123', portalType: 'admin' }),
+      });
+      const mgrForceLoginJson = (await mgrForceLoginRes.json()) as any;
+      const mgrRevokeToken = String(mgrForceLoginJson?.sessionToken || '');
+
+      const forceUserNow = await fetch(`${baseUrl}/api/superadmin/live-users/${targetEmployee.id}/force-logout`, {
+        method: 'POST',
+        headers: { 'x-user-id': superadmin.id },
+      });
+      const forceMgrNow = await fetch(`${baseUrl}/api/superadmin/live-users/${managerUser.id}/force-logout`, {
+        method: 'POST',
+        headers: { 'x-user-id': superadmin.id },
+      });
+      assert(
+        'Super Admin force-logout succeeds for both regular user and manager',
+        userForceLoginRes.status === 200 &&
+          mgrForceLoginRes.status === 200 &&
+          forceUserNow.status === 200 &&
+          forceMgrNow.status === 200
+      );
+
+      // Heartbeat immediately signals revoked:true even with x-user-id only (no refresh needed)
+      const userRevokedHb = await fetch(`${baseUrl}/api/auth/heartbeat`, {
+        method: 'POST',
+        headers: { 'x-user-id': targetEmployee.id, 'x-session-token': userRevokeToken },
+      });
+      const userRevokedHbJson = (await userRevokedHb.json()) as any;
+      const mgrRevokedHbNoToken = await fetch(`${baseUrl}/api/auth/heartbeat`, {
+        method: 'POST',
+        headers: { 'x-user-id': managerUser.id },
+      });
+      const mgrRevokedHbNoTokenJson = (await mgrRevokedHbNoToken.json()) as any;
+      const mgrSessionCheck = await fetch(`${baseUrl}/api/session`, {
+        headers: { 'x-user-id': managerUser.id, 'x-session-token': mgrRevokeToken },
+      });
+      const mgrSessionCheckJson = (await mgrSessionCheck.json()) as any;
+      assert(
+        'Force-logged-out user and manager immediately get active:false & revoked:true on heartbeat and user:null on /api/session',
+        userRevokedHbJson?.active === false &&
+          userRevokedHbJson?.revoked === true &&
+          mgrRevokedHbNoTokenJson?.active === false &&
+          mgrRevokedHbNoTokenJson?.revoked === true &&
+          mgrSessionCheckJson?.user === null &&
+          mgrSessionCheckJson?.sessionRevoked === true
+      );
+
+      // Force-logged-out user attempting to submit a ticket or catalog request gets 401 sessionRevoked (never creates under Super Admin)
+      const revokedTicketRes = await fetch(`${baseUrl}/api/tickets`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-user-id': targetEmployee.id,
+          'x-session-token': userRevokeToken,
+        },
+        body: JSON.stringify({
+          subject: 'Should be blocked after force-logout',
+          description: 'Revoked session must not create ticket',
+          category: 'Hardware & Workstations',
+        }),
+      });
+      const revokedTicketJson = (await revokedTicketRes.json()) as any;
+      const revokedCatalogRes = await fetch(`${baseUrl}/api/service-catalog/request`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-user-id': targetEmployee.id,
+          'x-session-token': userRevokeToken,
+        },
+        body: JSON.stringify({
+          catalogItemId: catalogItemForForceTest?.id,
+          formData: { Reason: 'Attempt with revoked session' },
+        }),
+      });
+      const revokedCatalogJson = (await revokedCatalogRes.json()) as any;
+      assert(
+        'Revoked session is immediately rejected (401 sessionRevoked:true) on ticket and service catalog submission',
+        revokedTicketRes.status === 401 &&
+          revokedTicketJson?.sessionRevoked === true &&
+          revokedCatalogRes.status === 401 &&
+          revokedCatalogJson?.sessionRevoked === true
+      );
+
+      // Logged-out / guest request without auth headers NEVER falls back to Super Admin on catalog or ticket creation
+      const anonCatalogRes = await fetch(`${baseUrl}/api/service-catalog/request`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          catalogItemId: catalogItemForForceTest?.id,
+          formData: { Reason: 'Unauthenticated catalog request' },
+        }),
+      });
+      const anonTicketNoEmailRes = await fetch(`${baseUrl}/api/tickets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subject: 'Unauthenticated ticket without email',
+          description: 'Must not fall back to Super Admin',
+          category: 'Hardware & Workstations',
+        }),
+      });
+      const guestTicketRes = await fetch(`${baseUrl}/api/tickets`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subject: 'Guest portal ticket after logout',
+          description: 'Submitted as explicit guest',
+          category: 'Hardware & Workstations',
+          requesterName: 'Outside Guest',
+          requesterEmail: 'outside.guest@example.org',
+        }),
+      });
+      const guestTicketJson = (await guestTicketRes.json()) as any;
+      assert(
+        'Logged-out catalog and ticket requests NEVER attribute to Super Admin (401/400 without identity, guest email stays Guest)',
+        anonCatalogRes.status === 401 &&
+          anonTicketNoEmailRes.status === 400 &&
+          guestTicketRes.status === 201 &&
+          guestTicketJson?.requesterEmail === 'outside.guest@example.org' &&
+          guestTicketJson?.requesterId !== superadmin.id &&
+          guestTicketJson?.requesterName !== superadmin.name
+      );
+
+      // Re-logging in after force-logout cleanly restores an active session
+      const reloginAfterForce = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: targetEmployee.email, password: 'LiveTest@123', portalType: 'user' }),
+      });
+      const reloginAfterForceJson = (await reloginAfterForce.json()) as any;
+      const freshHbRes = await fetch(`${baseUrl}/api/auth/heartbeat`, {
+        method: 'POST',
+        headers: {
+          'x-user-id': targetEmployee.id,
+          'x-session-token': String(reloginAfterForceJson?.sessionToken || ''),
+        },
+      });
+      const freshHbJson = (await freshHbRes.json()) as any;
+      assert(
+        'Re-logging in after force-logout cleanly clears revocation and restores active session',
+        reloginAfterForce.status === 200 && freshHbJson?.active === true
+      );
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
